@@ -206,6 +206,140 @@ class TestExtractDefInfoCCpp:
 
 
 # ---------------------------------------------------------------------------
+# _extract_def_info — Go
+# ---------------------------------------------------------------------------
+
+
+class TestExtractDefInfoGo:
+    def test_top_level_function_with_doc_comment(self):
+        code = """// Pick selects which program queue to dequeue from next.
+func Pick(queues map[string]QueueInfo) string {
+    return ""
+}"""
+        result = _extract_def_info(code)
+        assert result is not None
+        kind, name, docstring = result
+        assert kind == "function"
+        assert name == "Pick"
+        assert docstring == "Pick selects which program queue to dequeue from next."
+
+    def test_method_with_pointer_receiver_and_block_comment(self):
+        code = """/* Score returns the LAS priority score for the given program. */
+func (s *LASStrategy) Score(pid string) float64 {
+    return 0.0
+}"""
+        result = _extract_def_info(code)
+        assert result is not None
+        kind, name, docstring = result
+        assert kind == "function"
+        assert name == "Score"
+        assert docstring == "Score returns the LAS priority score for the given program."
+
+    def test_method_with_value_receiver(self):
+        code = """func (m ProgramMetrics) Decay(factor float64) {
+    // Apply exponential decay to attained service
+    m.attained *= factor
+}"""
+        result = _extract_def_info(code)
+        assert result is not None
+        kind, name, docstring = result
+        assert kind == "function"
+        assert name == "Decay"
+        assert docstring == "Apply exponential decay to attained service"
+
+    def test_generic_function(self):
+        code = """func Max[T int | float64](a, b T) T {
+    if a > b {
+        return a
+    }
+    return b
+}"""
+        result = _extract_def_info(code)
+        assert result is not None
+        kind, name, _ = result
+        assert kind == "function"
+        assert name == "Max"
+
+    def test_function_no_doc_uses_body_comment(self):
+        code = """func computeWait(qi QueueInfo) float64 {
+    // Use head-of-queue wait as a tiebreaker signal
+    return qi.HeadWaitMs
+}"""
+        result = _extract_def_info(code)
+        assert result is not None
+        kind, name, docstring = result
+        assert kind == "function"
+        assert name == "computeWait"
+        assert docstring == "Use head-of-queue wait as a tiebreaker signal"
+
+    def test_struct_type(self):
+        code = """// QueueInfo describes a non-empty per-program queue.
+type QueueInfo struct {
+    ProgramID  string
+    Length     int
+    HeadWaitMs float64
+}"""
+        result = _extract_def_info(code)
+        assert result is not None
+        kind, name, docstring = result
+        assert kind == "struct"
+        assert name == "QueueInfo"
+        assert docstring == "QueueInfo describes a non-empty per-program queue."
+
+    def test_interface_type(self):
+        code = """// Strategy is the pluggable scheduling policy interface.
+type Strategy interface {
+    Pick(queues map[string]QueueInfo) string
+}"""
+        result = _extract_def_info(code)
+        assert result is not None
+        kind, name, docstring = result
+        assert kind == "interface"
+        assert name == "Strategy"
+        assert docstring == "Strategy is the pluggable scheduling policy interface."
+
+
+# ---------------------------------------------------------------------------
+# extract_solution_language
+# ---------------------------------------------------------------------------
+
+
+class TestExtractSolutionLanguage:
+    def test_go(self):
+        code = """package fairness
+
+import "fmt"
+
+func Pick() string {
+    return ""
+}"""
+        assert _mod.extract_solution_language(code) == "go"
+
+    def test_python(self):
+        code = """import os
+
+def solve(x):
+    return x
+"""
+        assert _mod.extract_solution_language(code) == "python"
+
+    def test_java_not_misidentified_as_go(self):
+        code = """package com.example;
+
+public class Main {
+    public static void main(String[] args) {}
+}"""
+        # Java has `package` but no top-level `func`, so must be java not go.
+        assert _mod.extract_solution_language(code) == "java"
+
+    def test_cpp(self):
+        code = """#include <stdio.h>
+int main() { return 0; }
+"""
+        assert _mod.extract_solution_language(code) == "cpp"
+
+
+# ---------------------------------------------------------------------------
 # _extract_def_info — no match
 # ---------------------------------------------------------------------------
 

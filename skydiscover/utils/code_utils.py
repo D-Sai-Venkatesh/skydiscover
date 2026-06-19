@@ -158,6 +158,29 @@ def _extract_def_info(solution: str) -> Optional[Tuple[str, str, Optional[str]]]
         comment = _extract_c_comment(solution, cpp_class_match.start())
         return ("struct", name, _truncate_comment(comment))
 
+    # --- Go ---
+    # Top-level functions and methods. Optional `(receiver)` for methods,
+    # optional `[T any]` for generics. Reuses _extract_c_comment because
+    # Go uses // and /* */ exactly like C.
+    go_func_match = re.search(
+        r"^\s*func\s+(?:\([^)]*\)\s+)?(\w+)\s*(?:\[[^\]]*\])?\s*\(",
+        solution,
+        re.MULTILINE,
+    )
+    if go_func_match:
+        name = go_func_match.group(1)
+        comment = _extract_c_comment(solution, go_func_match.start())
+        return ("function", name, _truncate_comment(comment))
+
+    go_type_match = re.search(
+        r"^\s*type\s+(\w+)\s+(struct|interface)\b", solution, re.MULTILINE
+    )
+    if go_type_match:
+        name = go_type_match.group(1)
+        kind = "struct" if go_type_match.group(2) == "struct" else "interface"
+        comment = _extract_c_comment(solution, go_type_match.start())
+        return (kind, name, _truncate_comment(comment))
+
     return None
 
 
@@ -350,8 +373,15 @@ def extract_solution_language(solution: str) -> str:
     Returns:
         Detected language or "text" by default if no language is detected
     """
-    # Look for common language signatures
-    if re.search(r"^(import|from|def|class)\s", solution, re.MULTILINE):
+    # Look for common language signatures.
+    # Go is checked before Python because `import "fmt"` would also match
+    # Python's `^import\s` regex. Go's signature is the conjunction of
+    # `package <name>` and a top-level `func`, which is more specific.
+    if re.search(r"^package\s+\w+", solution, re.MULTILINE) and re.search(
+        r"^func\s+", solution, re.MULTILINE
+    ):
+        return "go"
+    elif re.search(r"^(import|from|def|class)\s", solution, re.MULTILINE):
         return "python"
     elif re.search(r"^(package|import java|public class)", solution, re.MULTILINE):
         return "java"
