@@ -4,13 +4,21 @@
 #   fairness_score = smoothstep(jain_wait; jain_floor -> 1.0)                     (fairer -> higher)
 #   combined       = latency_score^w_latency * fairness_score^w_fairness
 # Read by evaluator.py itself (NOT skydiscover's config.yaml, which drops unknown top-level keys).
-# latency_scale_ms ~= the baseline p99 wait (~9s in the contended regime below) so
-# the latency term sits near 0.5 at baseline and stays sensitive as p99 drops.
-latency_scale_ms: 9000.0
-# Per-program Jain over average wait. In the contended Llama-70B regime the
-# baseline sits ~0.64 (in the sensitive band above the floor) and a fairer Pick
-# reaches ~0.99, so a 0.5 floor gives the fairness term strong two-sided gradient.
-jain_floor: 0.5
+#
+# Tuned for the faithful-saturation engine. FINDING: with the real utilization
+# saturation gate, Pick is almost PURELY a fairness lever -- it barely moves the
+# p99 queue-wait tail (set by the saturation regime, not by Pick order: baseline
+# ~7.2s vs a wait-weighted Pick ~7.0s). So the score gradient comes from the
+# fairness term; latency_scale acts as a GUARD that penalizes tail-blowup policies.
+#
+# latency_scale_ms ~= baseline p99 wait (~7s), so latency_score sits ~0.5 at
+# baseline and is most sensitive there -- a Pick that inflates p99 (e.g. SJF's
+# ~15s) is penalized (latency_score -> ~0.32).
+latency_scale_ms: 7000.0
+# Per-program Jain over average wait. Baseline LAS ~0.62, a fairer Pick reaches
+# ~0.97; a 0.4 floor keeps baseline off the floor (fairness ~0.34) with a clean
+# ~3.4x gradient toward the fair optimum and zeroes only genuinely-unfair policies.
+jain_floor: 0.4
 w_latency: 1.0
 w_fairness: 1.0
 
