@@ -115,6 +115,7 @@ def evaluate(program_path):
                     f"--turns={sim['turns']}",
                     f"--kv-blocks={sim['kv_blocks']}",
                     f"--block-size={sim['block_size']}",
+                    f"--profile={sim.get('profile', 'qwen3-30b-a3b-4xh100')}",
                     f"--out={out_path}",
                 ]
                 if obj.get("trace"):

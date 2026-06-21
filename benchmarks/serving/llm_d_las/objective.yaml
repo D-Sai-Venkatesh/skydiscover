@@ -4,12 +4,12 @@
 #   fairness_score = smoothstep(jain_wait; jain_floor -> 1.0)                     (fairer -> higher)
 #   combined       = latency_score^w_latency * fairness_score^w_fairness
 # Read by evaluator.py itself (NOT skydiscover's config.yaml, which drops unknown top-level keys).
-latency_scale_ms: 1000.0
-# Per-program Jain over average wait. Using the harness trace (3 programs) the
-# index sits ~0.7-0.85, so a 0.5 floor keeps the baseline off the floor while
-# giving the fairness term real gradient in both directions. (With
-# program=session_id there are 137 single-flow programs and Pick has ~no
-# leverage -- LAS==FCFS -- so the harness trace is used for evolution.)
+# latency_scale_ms ~= the baseline p99 wait (~9s in the contended regime below) so
+# the latency term sits near 0.5 at baseline and stays sensitive as p99 drops.
+latency_scale_ms: 9000.0
+# Per-program Jain over average wait. In the contended Llama-70B regime the
+# baseline sits ~0.64 (in the sensitive band above the floor) and a fairer Pick
+# reaches ~0.99, so a 0.5 floor gives the fairness term strong two-sided gradient.
 jain_floor: 0.5
 w_latency: 1.0
 w_fairness: 1.0
@@ -24,9 +24,19 @@ seeds: [1, 2, 3]
 trace: traces/sessions_harness.json
 
 sim:
-  max_batch: 8
-  concurrent: 64
+  # Contended operating point. With only 137 sessions, `concurrent` saturates at
+  # ~137, so contention is created by a small running batch (max_batch=4). Under
+  # the roofline, Qwen3-MoE/4xH100 is too fast to queue, so evolution uses the
+  # heavier Llama-3.1-70B/4xH100 profile -- the regime where fair scheduling
+  # actually matters. Here baseline LAS p99 wait ~9.4s / Jain ~0.64, and a
+  # wait-weighted Pick reaches ~7.7s / 0.99 (dual leverage). Pulling more trace
+  # shards would allow a larger, more realistic batch.
+  max_batch: 4
+  concurrent: 96
   sessions_per_tenant: 64
   turns: 4
-  kv_blocks: 1024
+  kv_blocks: 4096
   block_size: 16
+  # FLOPs/bandwidth roofline profile (M2c). One of:
+  #   qwen3-30b-a3b-4xh100 | llama-3.1-70b-4xh100 | llama-3.1-8b-h100
+  profile: llama-3.1-70b-4xh100

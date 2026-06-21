@@ -310,18 +310,12 @@ func (q *eventQueue) Pop() any     { old := *q; n := len(old); it := old[n-1]; *
 
 // ---- simulator --------------------------------------------------------------
 
-type timing struct {
-	prefillUsPerTok float64
-	decodeUsPerTok  float64
-	batchAlpha      float64
-}
-
 type sim struct {
 	picker     string
 	maxBatch   int
 	concurrent int
 	blockSize  int
-	tm         timing
+	rp         rooflineProfile
 
 	tenants []string
 	queues  map[string][]*req
@@ -482,14 +476,32 @@ func (s *sim) dispatch() {
 	}
 }
 
+// serviceUs estimates a request's total service time with the FLOPs/bandwidth
+// roofline: one prefill step over the new (uncached) prompt tokens, then one
+// decode step per output token. The decode step is modeled as a batch of
+// batchAtAdmit concurrent decodes at the request's mean context length, so the
+// per-token decode cost reflects batch contention (weights amortized over the
+// batch, KV/activation bytes growing with it) -- the continuous-batching economics
+// the old parametric (1+alpha*(batch-1)) term only crudely approximated.
 func (s *sim) serviceUs(r *req) int64 {
+	seqStart := int64(r.coveredToks)
 	newPrefill := len(r.input) - r.coveredToks
 	if newPrefill < 0 {
 		newPrefill = 0
 	}
-	prefill := float64(newPrefill) * s.tm.prefillUsPerTok
-	decode := float64(r.output) * s.tm.decodeUsPerTok * (1 + s.tm.batchAlpha*float64(r.batchAtAdmit-1))
-	return int64(prefill + decode)
+	prefillUs := s.rp.stepUs([]prefillReq{{progress: seqStart, newTokens: newPrefill}}, nil)
+
+	batch := r.batchAtAdmit
+	if batch < 1 {
+		batch = 1
+	}
+	meanCtx := seqStart + int64(newPrefill) + int64(r.output)/2
+	decodes := make([]decodeReq, batch)
+	for i := range decodes {
+		decodes[i] = decodeReq{progress: meanCtx}
+	}
+	decodeStepUs := s.rp.stepUs(nil, decodes)
+	return prefillUs + int64(r.output)*decodeStepUs
 }
 
 func (s *sim) choose() string {
@@ -653,13 +665,24 @@ func main() {
 	totalBlocks := flag.Int("kv-blocks", 1024, "total KV blocks (lower = more KV pressure / admission stalls)")
 	out := flag.String("out", "", "also write metrics JSON to this file")
 	trace := flag.String("trace", "", "path to sessions.json from make_trace.py; empty = synthetic workload")
+	profile := flag.String("profile", "qwen3-30b-a3b-4xh100", "roofline profile: qwen3-30b-a3b-4xh100|llama-3.1-70b-4xh100|llama-3.1-8b-h100")
 	flag.Parse()
+
+	rp, ok := profiles[*profile]
+	if !ok {
+		names := make([]string, 0, len(profiles))
+		for n := range profiles {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		fmt.Fprintf(os.Stderr, "unknown profile %q (have: %v)\n", *profile, names)
+		os.Exit(1)
+	}
 
 	s := &sim{
 		picker: *picker, maxBatch: *maxBatch, concurrent: *concurrent, blockSize: *blockSize,
 		ctx: context.Background(),
-		// Parametric roofline (uncalibrated, Qwen3-30B-A3B / 4xH100 ballpark).
-		tm: timing{prefillUsPerTok: 50, decodeUsPerTok: 4000, batchAlpha: 0.03},
+		rp:  rp, // FLOPs/bandwidth roofline (uncalibrated; relative rankings)
 	}
 	s.kv = newKVCache(*totalBlocks, *blockSize)
 

@@ -14,11 +14,11 @@ hooks (`Pick` → `PreRequest` → `ResponseBody`) over a multi-tenant workload.
 
 ## Status at a glance
 
-This is built milestone-first. **What works today is M0–M3b**: the loop, paged
-KV cache + continuous-batching engine (parametric roofline), and real-trace
-replay as a per-session **causal DAG**. The full FLOPs roofline (M2c) and the
-Docker `ContainerizedEvaluator` for scaled evolution (M4) are the remaining
-milestones.
+This is built milestone-first. **What works today is M0–M3b + M2c**: the loop,
+paged KV cache + continuous-batching engine, a **FLOPs/bandwidth roofline** with
+real model profiles (Qwen3-30B-A3B, Llama-3.1-70B, Llama-3.1-8B on H100), and
+real-trace replay as a per-session **causal DAG**. The Docker
+`ContainerizedEvaluator` for scaled evolution (M4) is the remaining milestone.
 
 | Part | Status | Notes |
 |---|---|---|
@@ -31,7 +31,7 @@ milestones.
 | Objective: p99 queue-wait + Jain wait-fairness (smooth) | ✅ done | `objective.yaml` |
 | **Engine: KV cache + continuous batching** | ✅ **M2b done** | `sim/main.go`: batched engine, KV-gated admission, closed-loop multi-turn sessions |
 | **KV cache (paged, LRU, prefix reuse)** | ✅ **wired in + unit-tested** | `sim/kvcache.go`; gates admission + prefix hits cut prefill; `go test -run KVCache` green |
-| **Roofline timing (Qwen3-30B-A3B / 4×H100)** | 🟡 **parametric** | prefill compute-bound + decode memory-bound × batch (uncalibrated); full FLOPs port (BLIS `sim/latency`) = M2c |
+| **Roofline timing (FLOPs/bandwidth, profiles)** | ✅ **M2c done** | `sim/roofline.go`: step = max(compute, memory), TP/FP8/MoE/MFU-aware (ported from BLIS `sim/latency`); profiles Qwen3-30B-A3B & Llama-3.1-70B (4×H100) + Llama-3.1-8B (H100); `--profile` flag. Uncalibrated → relative rankings |
 | **Real trace replay (`Exgentic/agent-llm-traces`)** | ✅ **M3b done** | `make_trace.py` → per-session **causal DAG** (output→input/tool edges, transitive reduction, temporal fallback, `shared`/`output`/`unique` input segments); `sim --trace` replays the DAG with segment-driven KV reuse + parallel-branch concurrency |
 | Containerized eval (Docker, parallel scale) | ❌ **M-later** | `golang:1.25.11` image + `ContainerizedEvaluator` |
 
@@ -41,10 +41,23 @@ milestones.
 > stalls under pressure) and prefix-cache hits reduce prefill work. The engine
 > does continuous batching (`--max-batch`) over a closed-loop multi-turn workload
 > (`--concurrent` sessions whose turns share a growing token prefix, so reuse
-> fires). The **timing is a *parametric* roofline** (prefill compute-bound,
-> decode memory-bound × batch) with **uncalibrated** Qwen3-30B-A3B/4×H100
-> ballpark coefficients — so latencies are *relative rankings*, not physical. A
-> full FLOPs/bandwidth roofline (port of BLIS `sim/latency`) is M2c.
+> fires).
+>
+> **Roofline timing (M2c, done):** service time comes from a **FLOPs/bandwidth
+> roofline** (`sim/roofline.go`, ported from BLIS `sim/latency`): each request is
+> one prefill step over its uncached tokens plus one decode step per output token,
+> where step time = `max(compute_time, memory_time)` — TP-, FP8-, MoE- and
+> MFU-aware. A request's prefill is compute-bound (large GEMMs), decode is
+> memory-bound (weights re-read from HBM each step, amortized over the batch). Pick
+> a model with `--profile` (`qwen3-30b-a3b-4xh100`, `llama-3.1-70b-4xh100`,
+> `llama-3.1-8b-h100`). **Uncalibrated** (published H100 coefficients) → latencies
+> are *relative rankings*, not physical. e2e p99 on the real trace: Qwen3-MoE
+> ≈ 0.45 s, Llama-8B ≈ 1.15 s, Llama-70B ≈ 2.7 s (4×H100) — the right MoE-vs-dense
+> ordering. **Leverage finding:** Qwen3-MoE/4×H100 is too fast to queue on this
+> 137-session workload, so evolution uses the heavier **Llama-3.1-70B/4×H100** at
+> `concurrent=96 / max-batch=4` — the contended regime where fair scheduling
+> matters (baseline LAS p99 ≈ 9.4 s / Jain ≈ 0.64; a wait-weighted Pick reaches
+> ≈ 7.7 s / 0.99).
 
 ---
 
@@ -65,6 +78,8 @@ benchmarks/serving/llm_d_las/
     ├── main.go          # DES driver: DAG workload, event loop, cadence, metrics
     ├── kvcache.go       # paged KV cache (blocks, LRU, prefix-hash reuse)
     ├── kvcache_test.go  # KV unit test (M2b)
+    ├── roofline.go      # FLOPs/bandwidth roofline + model/hardware profiles (M2c)
+    ├── roofline_test.go # roofline physics tests (M2c)
     └── dag_test.go      # DAG-engine tests: branch overlap, serialization, segment id-reuse (M3b)
 ```
 
@@ -131,8 +146,9 @@ go run . --picker=las  --trace=$TR --seed=1   # the real plugin over the real DA
 go run . --picker=fcfs --trace=$TR --seed=1   # baseline: first-come-first-served
 go run . --picker=sjf  --trace=$TR --seed=1   # baseline: shortest-job-first
 go run . --picker=las  --seed=1               # synthetic closed-loop workload (no trace)
-# flags: --picker --seed --trace --max-batch --concurrent --kv-blocks --block-size
-#        --sessions-per-tenant --turns (synthetic only) --out=<file>
+# flags: --picker --seed --trace --profile --max-batch --concurrent --kv-blocks
+#        --block-size --sessions-per-tenant --turns (synthetic only) --out=<file>
+# --profile: qwen3-30b-a3b-4xh100 | llama-3.1-70b-4xh100 | llama-3.1-8b-h100
 ```
 Prints metrics JSON: `queue_wait_ms_{mean,p50,p99}`, `jain_wait`, `kv_hit_rate`,
 `admission_stalls`, `throughput_rps`, `by_tenant_avg_wait_ms`.
@@ -188,12 +204,12 @@ cd ../../../../llm-d-router && go test ./pkg/epp/framework/plugins/flowcontrol/f
   fair, → 0 = one tenant starved.
 - **throughput** is engine-bound (not a `Pick` lever) — reported for context.
 
-Example (M2b, KV + batching, 64 sessions / batch 8): default LAS scores
-`combined ≈ 0.007` (p99 wait ≈ 9.5 s, Jain ≈ 0.58, KV hit ≈ 0.22 — it favours a
-low-service tenant, hurting the tail/fairness but improving cache locality); a
-one-line reweight toward head-wait scores `combined ≈ 0.35` (p99 wait ≈ 1.9 s,
-Jain ≈ 0.99). Evolution climbs this gap. Note the scheduler↔KV-locality coupling:
-`Pick` affects the KV hit rate (LAS 0.22 vs FCFS 0.05), a real tradeoff to explore.
+Example (M2c roofline, Llama-3.1-70B/4×H100, `concurrent=96 / max-batch=4`, real
+DAG trace): default LAS scores `combined ≈ 0.131` (p99 wait ≈ 9.4 s, Jain ≈ 0.64
+— it weights attained-service heavily, so one program's tail suffers); a one-line
+reweight toward head-wait scores `combined ≈ 0.54` (p99 wait ≈ 7.7 s, Jain ≈ 0.99).
+Evolution climbs this gap. The scheduler↔KV-locality coupling still holds: `Pick`
+affects the KV hit rate, a real latency↔fairness↔cache tradeoff to explore.
 
 ---
 
@@ -203,11 +219,17 @@ Jain ≈ 0.99). Evolution climbs this gap. Note the scheduler↔KV-locality coup
   deterministic metrics, wired to the evaluator.
 - **M1 — objective + leverage** ✅ : queue-wait + Jain; LAS vs FCFS vs SJF probe.
 - **M2b — engine** ✅ : paged KV cache (LRU + prefix reuse) wired into a
-  continuous-batching engine over a closed-loop multi-turn workload; parametric
-  roofline timing. KV-gated admission + scheduler↔cache-locality coupling.
-- **M2c — full roofline** ⏭ **next** : port BLIS `sim/latency` (FLOPs/bandwidth,
-  FP8/TP/MoE-aware) + GPU+CPU KV tier; profile Qwen3-30B-A3B / Llama-3.1-70B on
-  4×H100 (uncalibrated, ranking-relative).
+  continuous-batching engine over a closed-loop multi-turn workload. KV-gated
+  admission + scheduler↔cache-locality coupling.
+- **M2c — full roofline** ✅ : `sim/roofline.go` ports BLIS `sim/latency`
+  (FLOPs/bandwidth, step = max(compute, memory), TP/FP8/MoE/MFU-aware) with a
+  HeadDim generalization for decoupled-head models (Qwen3). Profiles
+  Qwen3-30B-A3B & Llama-3.1-70B on 4×H100 + Llama-3.1-8B on H100 (`--profile`).
+  Tests (`sim/roofline_test.go`) pin the physics: memory-bound decode,
+  compute-scaling prefill, KV-reuse savings, MoE < dense. Uncalibrated →
+  relative rankings. **Finding:** Qwen3-MoE/4×H100 is too fast to queue here →
+  evolution uses Llama-3.1-70B/4×H100 at `concurrent=96/max-batch=4` (see the
+  roofline note above). *(GPU+CPU KV tiering: deferred, optional.)*
 - **M3a — real workload** ✅ : `make_trace.py` turned the HF parquet into a
   sequential per-session turn list with real token counts + inter-turn think
   time. **Finding:** with `program=session_id` (137 short flows) `Pick` has ~no

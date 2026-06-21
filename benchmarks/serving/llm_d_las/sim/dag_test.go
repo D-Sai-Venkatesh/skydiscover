@@ -15,7 +15,7 @@ func newTestSim(maxBatch, concurrent int) *sim {
 	s := &sim{
 		picker: "fcfs", maxBatch: maxBatch, concurrent: concurrent, blockSize: 16,
 		ctx: context.Background(),
-		tm:  timing{prefillUsPerTok: 50, decodeUsPerTok: 4000, batchAlpha: 0.03},
+		rp:  profiles["llama-3.1-8b-h100"],
 	}
 	s.kv = newKVCache(1 << 16, 16)
 	return s
