@@ -9,6 +9,7 @@ import uuid as _uuid
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
+import httpx
 import openai
 
 from skydiscover.config import LLMModelConfig
@@ -41,6 +42,27 @@ _OPENAI_API_PREFIXES = (
 )
 
 
+def _custom_http_client() -> Optional[httpx.Client]:
+    """Optional httpx client for corporate-TLS environments (env-gated).
+
+    For proxies whose root CA isn't in certifi (the openai SDK default trust
+    store), pick ONE of:
+      SKYDISCOVER_CA_BUNDLE=/path/to/ca.pem  -> verify against that CA bundle (safe).
+      SKYDISCOVER_INSECURE_TLS=1             -> DISABLE TLS verification (testing only).
+    Returns None when neither is set, so the SDK keeps its certifi default.
+    """
+    ca = os.environ.get("SKYDISCOVER_CA_BUNDLE")
+    if ca:
+        return httpx.Client(verify=ca)
+    if os.environ.get("SKYDISCOVER_INSECURE_TLS", "").lower() in ("1", "true", "yes"):
+        logger.warning(
+            "SKYDISCOVER_INSECURE_TLS set — TLS certificate verification is DISABLED "
+            "for LLM calls (use only on a trusted internal network)."
+        )
+        return httpx.Client(verify=False)
+    return None
+
+
 def is_openai_reasoning_model(model_name: str, api_base: str) -> bool:
     """Check if a model is an OpenAI reasoning model requiring special parameters."""
     api_base_lower = (api_base or "").lower()
@@ -68,6 +90,8 @@ class OpenAILLM(LLMInterface):
 
         max_retries = self.retries if self.retries is not None else 0
         is_azure = self.api_base and ".openai.azure.com" in self.api_base.lower()
+        # Optional custom transport for corporate-TLS environments (None = SDK default).
+        http_client = _custom_http_client()
 
         if is_azure:
             parsed_url = urlparse(self.api_base)
@@ -81,6 +105,7 @@ class OpenAILLM(LLMInterface):
                 api_version=api_version,
                 timeout=self.timeout,
                 max_retries=max_retries,
+                http_client=http_client,
             )
         else:
             self.client = openai.OpenAI(
@@ -88,6 +113,7 @@ class OpenAILLM(LLMInterface):
                 base_url=self.api_base,
                 timeout=self.timeout,
                 max_retries=max_retries,
+                http_client=http_client,
                 default_headers={
                     # RITS auth: send the configured api_key as the RITS_API_KEY header.
                     "RITS_API_KEY": self.api_key or "",

@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import queue
+import ssl
 import struct
 import threading
 import time
@@ -25,6 +26,22 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 logger = logging.getLogger(__name__)
+
+
+def _summary_ssl_context() -> Optional[ssl.SSLContext]:
+    """Optional SSL context for the urllib summary call in corporate-TLS envs.
+
+    Mirrors llm/openai.py's toggle (env-gated):
+      SKYDISCOVER_CA_BUNDLE=/path/to/ca.pem  -> verify against that CA bundle (safe).
+      SKYDISCOVER_INSECURE_TLS=1             -> DISABLE TLS verification (testing only).
+    Returns None (default verification) when neither is set.
+    """
+    ca = os.environ.get("SKYDISCOVER_CA_BUNDLE")
+    if ca:
+        return ssl.create_default_context(cafile=ca)
+    if os.environ.get("SKYDISCOVER_INSECURE_TLS", "").lower() in ("1", "true", "yes"):
+        return ssl._create_unverified_context()
+    return None
 
 DASHBOARD_PATH = Path(__file__).parent / "dashboard.html"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -1043,7 +1060,9 @@ class MonitorServer:
         )
 
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(
+                req, timeout=timeout, context=_summary_ssl_context()
+            ) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 return data["choices"][0]["message"]["content"].strip()
         except urllib.error.HTTPError as e:
