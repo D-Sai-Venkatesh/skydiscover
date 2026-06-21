@@ -45,17 +45,25 @@ prompt:
       - local helper closures (`f := func(...) ... {}`) defined inside the block.
 
     Goal: minimize the p99 (and mean) per-program QUEUE WAIT while maximizing
-    fairness = Jain's index over per-program average wait. Lower attained service
-    and longer head-of-queue wait generally help, but the policy is yours to
+    fairness = Jain's index over per-program average wait (combined into one
+    `combined_score`; higher is better). The workload is many concurrent multi-turn
+    agent "programs" sharing a saturated backend. IMPORTANT lever insight: in this
+    contended regime the p99 wait TAIL is largely set by congestion, not by which
+    program you pick first — so the biggest score gains usually come from improving
+    per-program wait FAIRNESS (don't starve any program; balance who waits). The
+    latency term mainly penalizes policies that make the tail WORSE. Lower attained
+    service and longer head-of-queue wait generally help, but the policy is yours to
     discover. The evaluator compiles your Pick into the real plugin and runs a
-    discrete-event simulator; higher combined_score is better.
+    discrete-event simulator.
 
     Constraints: keep it DETERMINISTIC — a program's score must depend only on the
     inputs/state (no Go-map-iteration-order effects; if you use `s.evolveState`,
     update it order-independently so two same-seed runs match). Never block or loop
     forever; set a finite score for every program in `entries` (omit one only to
-    never dispatch it). Do not call `time.Now()`/`time.Since()` and do not import
-    new packages (`sync`, `math`, `sort` are already imported).
+    never dispatch it). Do NOT call `time.Now()`/`time.Since()` (the clock seam owns
+    "now"); you MAY do duration math on the provided `now` and on `EnqueueTime()` /
+    `LastCompletionTime()` (e.g. `now.Sub(head.EnqueueTime())`). Do not import new
+    packages — `time`, `sync`, `math`, `sort` are already imported.
 
 evaluator:
   evaluation_file: "evaluator.py"
