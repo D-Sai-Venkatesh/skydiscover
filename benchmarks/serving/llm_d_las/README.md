@@ -18,6 +18,20 @@ out-of-block edits are discarded. The simulator compiles that **exact code** int
 the real plugin and drives its real lifecycle hooks (`Pick` → `PreRequest` →
 `ResponseBody`) over a multi-tenant workload.
 
+## ▶ Run the evaluator (score a candidate)
+
+```bash
+# from this directory. Scores the seed (or any candidate .go) -> combined_score
+# (higher is better), aggregated over several seeds. GO_BIN = your Go binary.
+GO_BIN=/c/Users/surya/sdk/go/bin/go.exe python evaluator.py strategy_las.go
+```
+
+Returns `{combined_score, validity, seed*_p99_wait_ms, seed*_jain_wait, ...}`.
+Missing `EVOLVE-BLOCK` markers / compile errors / runtime failures fail **safe** to
+`combined_score: 0.0` with an `error`. (Needs the pinned `../../../../llm-d-router`
+clone, Go 1.25, and `traces/sessions_harness.json` — all present.) The full
+evolution run is in [§3 below](#3-run-the-evolution).
+
 ---
 
 ## Status at a glance
