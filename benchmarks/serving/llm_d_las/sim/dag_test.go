@@ -13,7 +13,7 @@ import (
 // a large KV cache and batch so timing reflects the DAG, not back-pressure.
 func newTestSim(maxBatch, concurrent int) *sim {
 	s := &sim{
-		picker: "fcfs", maxBatch: maxBatch, concurrent: concurrent, blockSize: 16,
+		picker: "fcfs", maxBatch: maxBatch, concurrent: concurrent, replicas: 1, blockSize: 16,
 		ctx: context.Background(),
 		rp:  profiles["llama-3.1-8b-h100"],
 	}

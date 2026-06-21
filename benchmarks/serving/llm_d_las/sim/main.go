@@ -346,6 +346,7 @@ type sim struct {
 	picker     string
 	maxBatch   int
 	concurrent int
+	replicas   int // backend model-server replicas (pods); aggregate batch = maxBatch*replicas
 	blockSize  int
 	rp         rooflineProfile
 	light      bool // --light-kv: segment-derived covered, no id materialization/hashing
@@ -483,7 +484,7 @@ func (s *sim) onEventComplete(r *req) {
 }
 
 func (s *sim) dispatch() {
-	for s.running < s.maxBatch {
+	for s.running < s.maxBatch*s.replicas {
 		tenant := s.choose()
 		if tenant == "" {
 			return
@@ -522,7 +523,10 @@ func (s *sim) dispatch() {
 		r.coveredToks = covered
 		r.dispatchUs = simNowMicros
 		s.running++
-		r.batchAtAdmit = s.running
+		// Per-replica batch size: the aggregate in-flight requests are spread evenly
+		// across `replicas` pods, so each pod's continuous batch is ~running/replicas
+		// (the decode roofline is per-pod). With replicas=1 this is just `running`.
+		r.batchAtAdmit = (s.running + s.replicas - 1) / s.replicas
 		if !s.light {
 			if used := s.kv.usedBlocks(); used > s.kvPeak {
 				s.kvPeak = used
@@ -781,7 +785,8 @@ func (s *sim) programRecords() []programRec {
 func main() {
 	picker := flag.String("picker", "las", "pick policy: las|fcfs|sjf")
 	seed := flag.Int64("seed", 1, "workload RNG seed")
-	maxBatch := flag.Int("max-batch", 8, "max concurrent running requests (continuous batch)")
+	maxBatch := flag.Int("max-batch", 8, "max concurrent running requests per replica (continuous batch)")
+	replicas := flag.Int("replicas", 1, "backend model-server replicas/pods; aggregate batch capacity = max-batch * replicas")
 	concurrent := flag.Int("concurrent", 64, "concurrent active sessions (closed-loop load; keep >> max-batch for contention)")
 	sessionsPerTenant := flag.Int("sessions-per-tenant", 64, "sessions per tenant")
 	turns := flag.Int("turns", 4, "turns per session")
@@ -805,13 +810,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	if *replicas < 1 {
+		fmt.Fprintln(os.Stderr, "replicas must be >= 1")
+		os.Exit(1)
+	}
 	s := &sim{
-		picker: *picker, maxBatch: *maxBatch, concurrent: *concurrent, blockSize: *blockSize,
+		picker: *picker, maxBatch: *maxBatch, concurrent: *concurrent, replicas: *replicas, blockSize: *blockSize,
 		ctx:   context.Background(),
 		rp:    rp, // FLOPs/bandwidth roofline (uncalibrated; relative rankings)
 		light: *lightKV,
 	}
-	s.kv = newKVCache(*totalBlocks, *blockSize)
+	// KV capacity is aggregate across replicas (each pod has its own cache).
+	s.kv = newKVCache(*totalBlocks*(*replicas), *blockSize)
 
 	if *picker == "las" {
 		cfg := `{"strategy":"las","lasWeightService":0.8,"lasWeightHeadWait":0.2,"lasDecayFactor":0.99997,"lasHalfLifeSeconds":0}`

@@ -110,6 +110,7 @@ def evaluate(program_path):
                     GO_BIN, "run", f"-overlay={overlay_path}", ".",
                     "--picker=las", f"--seed={seed_i}",
                     f"--max-batch={sim['max_batch']}",
+                    f"--replicas={sim.get('replicas', 1)}",
                     f"--concurrent={sim['concurrent']}",
                     f"--sessions-per-tenant={sim['sessions_per_tenant']}",
                     f"--turns={sim['turns']}",

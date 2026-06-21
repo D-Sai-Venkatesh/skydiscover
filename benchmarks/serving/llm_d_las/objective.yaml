@@ -32,6 +32,7 @@ sim:
   # wait-weighted Pick reaches ~7.7s / 0.99 (dual leverage). Pulling more trace
   # shards would allow a larger, more realistic batch.
   max_batch: 4
+  replicas: 1     # backend model-server pods; aggregate batch = max_batch * replicas
   concurrent: 96
   sessions_per_tenant: 64
   turns: 4
