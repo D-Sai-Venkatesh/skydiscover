@@ -44,6 +44,13 @@ prompt:
         last-seen times, ...). Store any value type you define.
       - local helper closures (`f := func(...) ... {}`) defined inside the block.
 
+    The bullets above are just the RAW signals available — you are NOT limited to
+    using those quantities directly. Invent your OWN values and features by
+    combining/transforming them however you like (ratios, products, differences,
+    rankings/positions, time-windowed rates, EWMAs, decay, thresholds, saturation
+    detectors, starvation timers, ...) and persist any of them in `s.evolveState`.
+    The score for a program can be any deterministic function of whatever you derive.
+
     Goal: minimize the p99 (and mean) per-program QUEUE WAIT while maximizing
     fairness = Jain's index over per-program average wait (combined into one
     `combined_score`; higher is better). The workload is many concurrent multi-turn
