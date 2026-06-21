@@ -4,3 +4,6 @@ __pycache__/
 *.exe
 # regenerable per-program dumps (sim --dump-programs output)
 analysis/*_programs.json
+# full dataset (39 shards, ~12MB) downloaded on demand for full-corpus analysis
+traces/raw_full/
+analysis/sessions_full.json

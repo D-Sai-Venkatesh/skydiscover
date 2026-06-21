@@ -61,10 +61,12 @@ func usToTime(us int64) time.Time { return t0.Add(time.Duration(us) * time.Micro
 // within the same session; the event arrives waitUs after its last predecessor
 // completes. predRemaining/predMaxDone are per-run replay state.
 type evNode struct {
-	in     []int
-	out    int
-	preds  []int
-	waitUs int64
+	in      []int // full-KV mode: materialized input token-id stream (nil in --light-kv)
+	inCount int   // recorded input token count (== len(in) in full mode)
+	covered int   // --light-kv: KV-reused leading prefix tokens, derived from segments
+	out     int
+	preds   []int
+	waitUs  int64
 
 	predRemaining int
 	predMaxDone   int64
@@ -93,7 +95,8 @@ type req struct {
 	reqID     string
 	tenant    string
 	sessionID string
-	input     []int
+	input     []int // nil in --light-kv mode
+	inCount   int   // recorded input token count (used for timing/cost)
 	output    int
 	ir        *fwksched.InferenceRequest
 
@@ -128,7 +131,7 @@ func genSessions(seed int64, nTenants, sessionsPerTenant, turnsPerSession, l0, g
 				for i := 0; i < cum; i++ {
 					inp[i] = base + i
 				}
-				ev := &evNode{in: inp, out: output + r.Intn(output+1)}
+				ev := &evNode{in: inp, inCount: len(inp), out: output + r.Intn(output+1)}
 				if k > 0 {
 					ev.preds = []int{k - 1}
 					ev.waitUs = thinkUs
@@ -171,7 +174,7 @@ type traceFile struct {
 //
 // Unique ids live in [0, outBase) and output ids in [outBase, 2*outBase); both
 // are globally disjoint across sessions, so cross-session prefixes never collide.
-func loadTrace(path string, seed int64) []*simSession {
+func loadTrace(path string, seed int64, light bool) []*simSession {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "trace read error:", err)
@@ -188,10 +191,47 @@ func loadTrace(path string, seed int64) []*simSession {
 	out := make([]*simSession, 0, len(tf.Sessions))
 	for _, ts := range tf.Sessions {
 		events := make([]*evNode, len(ts.Events))
-		outIDs := make([][]int, len(ts.Events)) // each event's generated output ids
-		inIDs := make([][]int, len(ts.Events))  // each event's materialized input ids
+		var outIDs, inIDs [][]int
+		if !light {
+			outIDs = make([][]int, len(ts.Events)) // each event's generated output ids
+			inIDs = make([][]int, len(ts.Events))  // each event's materialized input ids
+		}
 		for i, te := range ts.Events {
-			// Reserve this event's output id-stream (consumers reference it).
+			// Validate predecessor indices reference strictly-earlier events (both
+			// modes). This guarantees the DAG is acyclic and every event is reachable
+			// from a root, so a closed-loop session always completes (a forward/cyclic
+			// edge would otherwise silently leak its concurrency slot).
+			for _, p := range te.Preds {
+				if p < 0 || p >= i {
+					fmt.Fprintf(os.Stderr, "trace error: session %s event %d has out-of-order pred %d (must be in [0,%d))\n", ts.ID, i, p, i)
+					os.Exit(1)
+				}
+			}
+			ev := &evNode{inCount: te.In, out: te.Out, preds: te.Preds, waitUs: te.WaitUs}
+
+			if light {
+				// --light-kv: skip id materialization (and the SHA-256 prefix hashing
+				// it feeds) entirely -- it does not scale to very long contexts. The
+				// KV-reused prefix is the leading contiguous run of shared/output
+				// segments (the cacheable prefix); `covered` is that length, and the
+				// engine assumes ample KV (no eviction of the reused prefix).
+				cov := 0
+				for _, sg := range te.Segments {
+					if sg.Type == "shared" || sg.Type == "output" {
+						cov += sg.Tokens
+					} else {
+						break // first unique segment ends the reusable prefix
+					}
+				}
+				if cov > te.In {
+					cov = te.In
+				}
+				ev.covered = cov
+				events[i] = ev
+				continue
+			}
+
+			// Full mode: reserve this event's output id-stream (consumers reference it).
 			oid := make([]int, te.Out)
 			for k := range oid {
 				oid[k] = int(outBase + outCtr)
@@ -260,17 +300,9 @@ func loadTrace(path string, seed int64) []*simSession {
 				in = in[:te.In]
 			}
 			inIDs[i] = in
-			// Validate predecessor indices reference strictly-earlier events. This
-			// guarantees the DAG is acyclic and every event is reachable from a root,
-			// so a closed-loop session always completes (a forward/cyclic edge would
-			// otherwise silently leak its concurrency slot and undercount load).
-			for _, p := range te.Preds {
-				if p < 0 || p >= i {
-					fmt.Fprintf(os.Stderr, "trace error: session %s event %d has out-of-order pred %d (must be in [0,%d))\n", ts.ID, i, p, i)
-					os.Exit(1)
-				}
-			}
-			events[i] = &evNode{in: in, out: te.Out, preds: te.Preds, waitUs: te.WaitUs}
+			ev.in = in
+			ev.inCount = len(in)
+			events[i] = ev
 		}
 		out = append(out, newSession(ts.ID, ts.Program, events))
 	}
@@ -316,6 +348,7 @@ type sim struct {
 	concurrent int
 	blockSize  int
 	rp         rooflineProfile
+	light      bool // --light-kv: segment-derived covered, no id materialization/hashing
 
 	tenants []string
 	queues  map[string][]*req
@@ -333,6 +366,9 @@ type sim struct {
 	stalls    int
 	kvPeak    int
 
+	lightCovered int64 // --light-kv: sum of covered prefix tokens (for hit rate)
+	lightInTotal int64 // --light-kv: sum of input tokens
+
 	fp  flowcontrol.FairnessPolicy
 	pre fwkrc.PreRequest
 	rb  fwkrc.ResponseBodyProcessor
@@ -349,7 +385,7 @@ func (s *sim) newReq(sess *simSession, idx int) *req {
 	s.reqCounter++
 	return &req{
 		reqID: fmt.Sprintf("r%d", s.reqCounter), tenant: sess.tenant, sessionID: sess.id,
-		input: ev.in, output: ev.out, sess: sess, evIdx: idx,
+		input: ev.in, inCount: ev.inCount, output: ev.out, sess: sess, evIdx: idx,
 		ir: &fwksched.InferenceRequest{FairnessID: sess.tenant},
 	}
 }
@@ -398,17 +434,20 @@ func (s *sim) run(sessions []*simSession) {
 		case evCompletion:
 			s.running--
 			ev.r.completeUs = simNowMicros
-			s.kv.release(ev.r.reqID)
+			if !s.light {
+				s.kv.release(ev.r.reqID)
+			}
 			if s.picker == "las" {
 				resp := &fwkrc.Response{
 					EndOfStream: true,
 					Usage: requesthandling.Usage{
-						PromptTokens:     len(ev.r.input),
+						PromptTokens:     ev.r.inCount,
 						CompletionTokens: ev.r.output,
 					},
 				}
 				s.rb.ResponseBody(s.ctx, ev.r.ir, resp, nil)
 			}
+			ev.r.input = nil // no longer needed; let the id stream be GC'd
 			s.completed = append(s.completed, ev.r)
 			s.onEventComplete(ev.r)
 		}
@@ -435,6 +474,9 @@ func (s *sim) onEventComplete(r *req) {
 		}
 	}
 	if sess.doneCount == len(sess.events) {
+		for _, e := range sess.events {
+			e.in = nil // session done -> release its materialized id streams
+		}
 		delete(s.active, sess.id)
 		s.activate()
 	}
@@ -449,16 +491,31 @@ func (s *sim) dispatch() {
 		q := s.queues[tenant]
 		r := q[0]
 
-		covered, ok := s.kv.allocatePrefill(r.reqID, r.input)
-		if !ok {
-			s.stalls++ // KV-pressure admission stall (HoL); retry after a completion
-			return
-		}
-		decodeBlocks := (r.output + s.blockSize - 1) / s.blockSize
-		if !s.kv.reserveBlocks(r.reqID, decodeBlocks) {
-			s.kv.release(r.reqID)
-			s.stalls++
-			return
+		var covered int
+		if s.light {
+			// Segment-derived reused prefix, block-aligned; assume ample KV (no
+			// eviction / admission stalls). Avoids materializing + hashing the
+			// (possibly 100k+ token) id stream.
+			ev := r.sess.events[r.evIdx]
+			covered = (ev.covered / s.blockSize) * s.blockSize
+			if covered > r.inCount {
+				covered = r.inCount
+			}
+			s.lightCovered += int64(covered)
+			s.lightInTotal += int64(r.inCount)
+		} else {
+			var ok bool
+			covered, ok = s.kv.allocatePrefill(r.reqID, r.input)
+			if !ok {
+				s.stalls++ // KV-pressure admission stall (HoL); retry after a completion
+				return
+			}
+			decodeBlocks := (r.output + s.blockSize - 1) / s.blockSize
+			if !s.kv.reserveBlocks(r.reqID, decodeBlocks) {
+				s.kv.release(r.reqID)
+				s.stalls++
+				return
+			}
 		}
 
 		s.queues[tenant] = q[1:] // commit the dequeue
@@ -466,8 +523,10 @@ func (s *sim) dispatch() {
 		r.dispatchUs = simNowMicros
 		s.running++
 		r.batchAtAdmit = s.running
-		if used := s.kv.usedBlocks(); used > s.kvPeak {
-			s.kvPeak = used
+		if !s.light {
+			if used := s.kv.usedBlocks(); used > s.kvPeak {
+				s.kvPeak = used
+			}
 		}
 		if s.picker == "las" {
 			s.pre.PreRequest(s.ctx, r.ir, nil)
@@ -485,7 +544,7 @@ func (s *sim) dispatch() {
 // the old parametric (1+alpha*(batch-1)) term only crudely approximated.
 func (s *sim) serviceUs(r *req) int64 {
 	seqStart := int64(r.coveredToks)
-	newPrefill := len(r.input) - r.coveredToks
+	newPrefill := r.inCount - r.coveredToks
 	if newPrefill < 0 {
 		newPrefill = 0
 	}
@@ -643,11 +702,18 @@ func (s *sim) metrics(seed int64) metrics {
 	if simSec > 0 {
 		tput = float64(len(s.completed)) / simSec
 	}
+	kvHit := s.kv.hitRate()
+	if s.light {
+		kvHit = 0.0
+		if s.lightInTotal > 0 {
+			kvHit = float64(s.lightCovered) / float64(s.lightInTotal)
+		}
+	}
 	return metrics{
 		Picker: s.picker, Seed: seed, Completed: len(s.completed),
 		QueueWaitMean: mean, QueueWaitP50: percentile(waits, 50), QueueWaitP99: percentile(waits, 99),
 		E2EP99: percentile(e2es, 99), JainWait: jain, ThroughputRPS: tput, SimSeconds: simSec,
-		KVHitRate: s.kv.hitRate(), KVPeakBlocks: s.kvPeak, AdmissionStalls: s.stalls,
+		KVHitRate: kvHit, KVPeakBlocks: s.kvPeak, AdmissionStalls: s.stalls,
 		ByTenantAvg: byTenant,
 	}
 }
@@ -725,6 +791,7 @@ func main() {
 	trace := flag.String("trace", "", "path to sessions.json from make_trace.py; empty = synthetic workload")
 	profile := flag.String("profile", "qwen3-30b-a3b-4xh100", "roofline profile: qwen3-30b-a3b-4xh100|llama-3.1-70b-4xh100|llama-3.1-8b-h100")
 	dumpPrograms := flag.String("dump-programs", "", "write per-program e2e records (JSON array) to this file (for CDF analysis)")
+	lightKV := flag.Bool("light-kv", false, "segment-derived KV reuse, no id materialization/hashing (for very long contexts / large corpora; assumes ample KV)")
 	flag.Parse()
 
 	rp, ok := profiles[*profile]
@@ -740,8 +807,9 @@ func main() {
 
 	s := &sim{
 		picker: *picker, maxBatch: *maxBatch, concurrent: *concurrent, blockSize: *blockSize,
-		ctx: context.Background(),
-		rp:  rp, // FLOPs/bandwidth roofline (uncalibrated; relative rankings)
+		ctx:   context.Background(),
+		rp:    rp, // FLOPs/bandwidth roofline (uncalibrated; relative rankings)
+		light: *lightKV,
 	}
 	s.kv = newKVCache(*totalBlocks, *blockSize)
 
@@ -761,7 +829,7 @@ func main() {
 	simNowMicros = 0
 	var sessions []*simSession
 	if *trace != "" {
-		sessions = loadTrace(*trace, *seed)
+		sessions = loadTrace(*trace, *seed, *lightKV)
 	} else {
 		sessions = genSessions(*seed, 2, *sessionsPerTenant, *turns, 64, 64, 32, 10000)
 	}

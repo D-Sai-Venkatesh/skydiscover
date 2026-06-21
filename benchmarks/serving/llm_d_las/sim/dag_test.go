@@ -160,7 +160,7 @@ func TestLoadTraceSegmentsReuseIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sessions := loadTrace(path, 1)
+	sessions := loadTrace(path, 1, false)
 	if len(sessions) != 1 || len(sessions[0].events) != 2 {
 		t.Fatalf("unexpected sessions/events: %+v", sessions)
 	}
@@ -193,7 +193,7 @@ func TestLoadTraceSegmentsReuseIDs(t *testing.T) {
 		t.Fatal("e1 did not complete")
 	}
 	s := newTestSim(8, 1)
-	runSessions(s, loadTrace(path, 1))
+	runSessions(s, loadTrace(path, 1, false))
 	if s.kv.hitRate() <= 0 {
 		t.Errorf("expected KV reuse from shared/output segments, hitRate=%f", s.kv.hitRate())
 	}

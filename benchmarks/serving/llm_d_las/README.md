@@ -194,6 +194,16 @@ cd ../analysis && python plot_programs_cdf.py --in qwen3_programs.json \
 ```
 The script works for any `--profile` (swap the dump and `--title`).
 
+**Full corpus (all 1,781 programs).** The repo ships 3 curated shards (137 programs).
+To run over the whole HuggingFace dataset, download all 39 shards, build the trace,
+and run with `--light-kv` — the full contexts (median ~26k, max ~178k tokens) make
+the per-token KV id materialization+hashing infeasible (~10 GB), so `--light-kv`
+derives the KV-reused prefix from the trace segments instead (no id streams, ample
+KV assumed). It reproduces full-mode timing exactly where contexts are small enough
+that full mode never evicts. `qwen3_full_cdf.png` was made this way (median total
+client time 113 s; quartile medians 48 / 92 / 148 / 369 s for 2–7 / 7–13 / 13–27 /
+27–151 requests). The 39 shards (~940 MB) are gitignored.
+
 ---
 
 ## Configuration
