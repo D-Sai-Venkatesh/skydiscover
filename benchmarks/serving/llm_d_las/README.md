@@ -5,10 +5,18 @@ Evolve the **scheduling logic of the real llm-d-router LAS fairness plugin**
 skydiscover, scoring each candidate on a fast, deterministic discrete-event
 simulator (DES) instead of slow real benchmarks.
 
-The candidate program is the plugin's `strategy_las.go`. Only the scoring policy
-inside `LASStrategy.Pick` (the `// EVOLVE-BLOCK`) is mutated; the simulator
-compiles that **exact code** into the real plugin and drives its real lifecycle
-hooks (`Pick` → `PreRequest` → `ResponseBody`) over a multi-tenant workload.
+The candidate program is the plugin's `strategy_las.go`. Evolution mutates a
+**single `// EVOLVE-BLOCK`** (skydiscover's standard marker; adaevolve uses one
+block) — the `Pick` scoring body. It is **not** limited to reweighting service vs.
+head-wait: inside that one block the evolved code may define **local helper
+closures**, derive **any new feature** from the raw queues/metrics, and persist
+**new state** across calls via the fixed `LASStrategy.evolveState` scratch map.
+Everything else — the signatures, the `OnCompleted` cost math (the
+`OnCompleted(100,50)⇒200` oracle), the clock seam, and the deterministic arg-max —
+is fixed: the evaluator re-splices only the EVOLVE-BLOCK into a pristine seed, so
+out-of-block edits are discarded. The simulator compiles that **exact code** into
+the real plugin and drives its real lifecycle hooks (`Pick` → `PreRequest` →
+`ResponseBody`) over a multi-tenant workload.
 
 ---
 
@@ -103,15 +111,29 @@ Sibling clones (one level above the skydiscover repo), pinned:
    multi-tenant arrival stream into a single-server engine; the saturation gate
    (`running >= capacity`) mirrors the real controller's stop-when-saturated
    dispatch, one request per cycle.
-3. **Evaluator** (`evaluator.py`) re-splices ONLY the candidate's EVOLVE-BLOCK
-   into the pristine seed (so signatures / `OnCompleted` / the seam can't be
-   broken — the `OnCompleted(100,50)=>200` oracle holds by construction), then
-   builds the driver with `go run -overlay=...` mapping the candidate over the
-   clone's `strategy_las.go`. The shared clone is never mutated → concurrent
-   evaluations are race-free. It runs several seeds and aggregates.
+3. **Evaluator** (`evaluator.py`) re-splices ONLY the candidate's `EVOLVE-BLOCK`
+   into the pristine seed (so signatures / `OnCompleted` / the seam can't be broken
+   — the `OnCompleted(100,50)=>200` oracle holds by construction), then builds the
+   driver with `go run -overlay=...` mapping the candidate over the clone's
+   `strategy_las.go`. The shared clone is never mutated → concurrent evaluations are
+   race-free. It runs several seeds and aggregates into one `combined_score`.
 
 Only the three hooks + `LASStrategy` are real code; the dispatch cadence,
 saturation detector and engine are faithful **models**.
+
+> **`EVOLVE-BLOCK` is skydiscover's standard marker; we use exactly one.** The
+> region is the literal comment pair `// EVOLVE-BLOCK-START/END` in `strategy_las.go`
+> (what adaevolve edits) plus the matching `MARK_START/END` in `evaluator.py` (the
+> re-splice boundary). To give evolution "new state / helpers" without a second
+> block, the `LASStrategy.evolveState` scratch map is a *fixed* field the one block
+> may use, and helpers are written as local closures inside the block.
+
+> **Dumps and plots are offline analysis, not part of the evolution loop.** During a
+> skydiscover run the evaluator only needs the `combined_score` — it never produces
+> dumps or plots. The `--dump-programs` / `--dump-waits` flags and the `analysis/`
+> CDF scripts are a *separate* step you run by hand on a chosen program (the baseline,
+> or a winning evolved candidate) to visualize its behavior. Evolve first, pick a
+> winner, *then* run it with `--dump-*` and plot.
 
 ---
 

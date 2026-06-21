@@ -39,6 +39,11 @@ TARGET = os.path.join(
 )
 GO_BIN = os.environ.get("GO_BIN", "go")
 
+# skydiscover's standard marker (adaevolve uses a SINGLE EVOLVE-BLOCK). Re-splicing
+# ONLY this region into a pristine seed keeps every signature, the OnCompleted cost
+# math, the clock seam, and the deterministic arg-max intact (out-of-region edits
+# are discarded). The block may still invent new state (via LASStrategy.evolveState),
+# define local helper closures, and derive new features from the raw queues.
 MARK_START = "// EVOLVE-BLOCK-START"
 MARK_END = "// EVOLVE-BLOCK-END"
 
@@ -50,7 +55,7 @@ def _resplice(candidate_src, seed_src):
         return None
     block = candidate_src[ci + len(MARK_START):cj]
     si, sj = seed_src.find(MARK_START), seed_src.find(MARK_END)
-    if si == -1 or sj == -1:
+    if si == -1 or sj == -1 or sj < si:
         return None
     return seed_src[:si + len(MARK_START)] + block + seed_src[sj:]
 

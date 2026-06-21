@@ -82,6 +82,14 @@ type LASStrategy struct {
 	halfLifeSeconds float64
 
 	state sync.Map // key: program ID (string), value: *lasState
+
+	// evolveState is free scratch space the EVOLVED block may use to invent and
+	// persist ANY new state across Pick calls (per-program history, EWMAs,
+	// counters, last-seen timestamps, ...). It is a FIXED field (so the single
+	// EVOLVE-BLOCK can stay where adaevolve expects it), but untouched by the seed
+	// and the fixed hooks, so using it cannot break the OnCompleted(100,50)=>200
+	// oracle or any signature. The evolved block decides what to store (any type).
+	evolveState sync.Map
 }
 
 func (s *LASStrategy) getOrCreateState(id string) *lasState {
@@ -153,9 +161,19 @@ func (s *LASStrategy) Pick(_ int, queues map[string]QueueInfo) flowcontrol.FlowQ
 		return nil
 	}
 
-	// scores[id] is the dispatch priority for each non-empty program's head
-	// request (higher = serve sooner). Only this block is evolved; the data
-	// gathering above and the deterministic selection below are fixed.
+	// The SINGLE evolve block. It fills `scores` (the data gathering above and the
+	// deterministic arg-max below are FIXED). It is NOT limited to reweighting
+	// service/head-wait -- it may define local helper closures, derive ANY new
+	// feature from the raw queues/metrics, and persist invented state in
+	// s.evolveState across Pick calls. Available to it:
+	//   entries[id]                 {service (attained), headWaitMs} per candidate
+	//   minService/maxService, minWait/maxWait   ranges for normalization
+	//   queues[id]                  RAW QueueInfo: Len, Queue.PeekHead().EnqueueTime(),
+	//                               Metrics (InFlight/AverageWaitTime/DispatchedCount/
+	//                               LastCompletionTime) -- derive ANY feature
+	//   s.state / s.evolveState     per-program LAS state / invented scratch state
+	//   now                         current time (clock seam)
+	// Contract: put a float in scores[id] for every id in `entries`.
 	scores := make(map[string]float64, len(entries))
 	// EVOLVE-BLOCK-START
 	for id, e := range entries {
