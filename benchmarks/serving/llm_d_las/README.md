@@ -182,8 +182,10 @@ cd ../../../../llm-d-router && go test ./pkg/epp/framework/plugins/flowcontrol/f
 ### 5. Per-program CDF plots
 ```bash
 # Dump one record per program (with program=session_id, one program = one agent
-# run), then plot CDFs of per-program e2e serving latency (overall + grouped by
-# number of requests). e2e_ms = sum of per-request queue+prefill+decode.
+# run), then plot CDFs of per-program time over ALL programs + grouped by quartile
+# of #requests. Default metric is wall_ms = TOTAL client-side time (first request
+# -> last response, incl. inter-turn think). Use --field e2e_ms for serving-only
+# latency (queue+prefill+decode), --group fixed for fixed request-count buckets.
 cd sim && go run . --picker=las --trace=../traces/sessions.json \
   --profile=qwen3-30b-a3b-4xh100 --concurrent=64 --max-batch=8 --kv-blocks=4096 \
   --dump-programs=../analysis/qwen3_programs.json
