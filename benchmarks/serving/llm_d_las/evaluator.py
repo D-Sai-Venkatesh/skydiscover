@@ -116,6 +116,7 @@ def evaluate(program_path):
                     "--picker=las", f"--seed={seed_i}",
                     f"--max-batch={sim['max_batch']}",
                     f"--replicas={sim.get('replicas', 1)}",
+                    f"--session-rate={sim.get('session_rate', 0)}",
                     f"--concurrent={sim['concurrent']}",
                     f"--sessions-per-tenant={sim['sessions_per_tenant']}",
                     f"--turns={sim['turns']}",

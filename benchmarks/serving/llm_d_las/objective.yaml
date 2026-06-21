@@ -32,16 +32,16 @@ seeds: [1, 2, 3]
 trace: traces/sessions_harness.json
 
 sim:
-  # Contended operating point. With only 137 sessions, `concurrent` saturates at
-  # ~137, so contention is created by a small running batch (max_batch=4). Under
-  # the roofline, Qwen3-MoE/4xH100 is too fast to queue, so evolution uses the
-  # heavier Llama-3.1-70B/4xH100 profile -- the regime where fair scheduling
-  # actually matters. Here baseline LAS p99 wait ~9.4s / Jain ~0.64, and a
-  # wait-weighted Pick reaches ~7.7s / 0.99 (dual leverage). Pulling more trace
-  # shards would allow a larger, more realistic batch.
+  # OPEN-LOOP operating point: programs (sessions) arrive at session_rate/sec
+  # (Poisson), independent of completions, so `concurrent` is IGNORED and the load
+  # is set purely by the arrival rate. On the heavier Llama-3.1-70B/4xH100 profile
+  # (where fair scheduling matters), session_rate=15 over the 137-session harness
+  # trace is a contended regime with strong Pick leverage:
+  #   LAS p99 ~7.5s / Jain ~0.60  vs  FCFS ~7.1s / 1.0  vs  SJF ~13.3s / 0.9.
+  session_rate: 15
   max_batch: 4
   replicas: 1     # backend model-server pods; aggregate batch = max_batch * replicas
-  concurrent: 96
+  concurrent: 96  # ignored when session_rate > 0 (open-loop)
   sessions_per_tenant: 64
   turns: 4
   kv_blocks: 4096
