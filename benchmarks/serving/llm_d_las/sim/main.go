@@ -355,13 +355,15 @@ func (q *eventQueue) Pop() any     { old := *q; n := len(old); it := old[n-1]; *
 // ---- simulator --------------------------------------------------------------
 
 type sim struct {
-	picker     string
-	maxBatch   int
-	concurrent int
-	replicas   int // backend model-server replicas (pods); aggregate batch = maxBatch*replicas
-	blockSize  int
-	rp         rooflineProfile
-	light      bool // --light-kv: segment-derived covered, no id materialization/hashing
+	picker      string
+	maxBatch    int
+	concurrent  int     // closed-loop: keep this many sessions active (used when sessionRate==0)
+	sessionRate float64 // open-loop: sessions/sec (Poisson arrivals); >0 disables the concurrency cap
+	seed        int64   // RNG seed (for open-loop inter-arrival times)
+	replicas    int     // backend model-server replicas (pods); aggregate batch = maxBatch*replicas
+	blockSize   int
+	rp          rooflineProfile
+	light       bool // --light-kv: segment-derived covered, no id materialization/hashing
 
 	tenants []string
 	queues  map[string][]*req
@@ -406,6 +408,28 @@ func (s *sim) newReq(sess *simSession, idx int) *req {
 	}
 }
 
+// openLoopArrivals schedules EVERY session to begin at its own Poisson arrival
+// time (rate s.sessionRate sessions/sec, exponential inter-arrivals) -- an
+// open-loop load with NO concurrency cap: arrivals are independent of completions,
+// so if the rate exceeds service capacity the queues (and waits) grow without
+// bound during the arrival window. Each session's root events fire at its arrival
+// time (+ their wait); intra-session turns still follow the DAG.
+func (s *sim) openLoopArrivals() {
+	rng := rand.New(rand.NewSource(s.seed ^ 0x5f3759df))
+	var tUs int64
+	for _, sess := range s.pending {
+		// inter-arrival ~ Exp(rate): dt = -ln(U)/rate seconds
+		dt := -math.Log(1.0-rng.Float64()) / s.sessionRate
+		tUs += int64(dt * 1e6)
+		for idx, ev := range sess.events {
+			if len(ev.preds) == 0 {
+				s.push(tUs+ev.waitUs, evArrival, s.newReq(sess, idx))
+			}
+		}
+	}
+	s.pending = nil // all arrivals scheduled; onEventComplete won't re-activate
+}
+
 // activate starts pending sessions until `concurrent` are active, scheduling each
 // session's root events (no predecessors) as arrivals at the current sim time.
 func (s *sim) activate() {
@@ -440,7 +464,11 @@ func (s *sim) run(sessions []*simSession) {
 	sort.Strings(s.tenants)
 
 	heap.Init(&s.eq)
-	s.activate()
+	if s.sessionRate > 0 {
+		s.openLoopArrivals() // schedule every session at a Poisson arrival time
+	} else {
+		s.activate() // closed-loop: keep `concurrent` sessions active
+	}
 
 	for s.eq.Len() > 0 {
 		ev := heap.Pop(&s.eq).(*event)
@@ -855,6 +883,16 @@ func (s *sim) programRecords() []programRec {
 	return recs
 }
 
+// requestWaitsMs returns every completed request's flow-control queue wait (ms),
+// i.e. enqueue -> flow-dispatch -- the wait Pick controls -- for a wait CDF.
+func (s *sim) requestWaitsMs() []float64 {
+	out := make([]float64, 0, len(s.completed))
+	for _, r := range s.completed {
+		out = append(out, float64(r.dispatchUs-r.enqueueUs)/1000.0)
+	}
+	return out
+}
+
 // ---- main -------------------------------------------------------------------
 
 func main() {
@@ -862,7 +900,8 @@ func main() {
 	seed := flag.Int64("seed", 1, "workload RNG seed")
 	maxBatch := flag.Int("max-batch", 8, "max concurrent running requests per replica (continuous batch)")
 	replicas := flag.Int("replicas", 1, "backend model-server replicas/pods; aggregate batch capacity = max-batch * replicas")
-	concurrent := flag.Int("concurrent", 64, "concurrent active sessions (closed-loop load; keep >> max-batch for contention)")
+	concurrent := flag.Int("concurrent", 64, "closed-loop: concurrent active sessions (used when --session-rate=0)")
+	sessionRate := flag.Float64("session-rate", 0, "open-loop: session arrivals/sec (Poisson); >0 disables the concurrency cap")
 	sessionsPerTenant := flag.Int("sessions-per-tenant", 64, "sessions per tenant")
 	turns := flag.Int("turns", 4, "turns per session")
 	blockSize := flag.Int("block-size", 16, "KV tokens per block")
@@ -871,6 +910,7 @@ func main() {
 	trace := flag.String("trace", "", "path to sessions.json from make_trace.py; empty = synthetic workload")
 	profile := flag.String("profile", "qwen3-30b-a3b-4xh100", "roofline profile: qwen3-30b-a3b-4xh100|llama-3.1-70b-4xh100|llama-3.1-8b-h100")
 	dumpPrograms := flag.String("dump-programs", "", "write per-program e2e records (JSON array) to this file (for CDF analysis)")
+	dumpWaits := flag.String("dump-waits", "", "write every request's queue-wait ms (JSON array) to this file (for a wait CDF)")
 	lightKV := flag.Bool("light-kv", false, "segment-derived KV reuse, no id materialization/hashing (for very long contexts / large corpora; assumes ample KV)")
 	flag.Parse()
 
@@ -891,6 +931,7 @@ func main() {
 	}
 	s := &sim{
 		picker: *picker, maxBatch: *maxBatch, concurrent: *concurrent, replicas: *replicas, blockSize: *blockSize,
+		sessionRate: *sessionRate, seed: *seed,
 		ctx:   context.Background(),
 		rp:    rp, // FLOPs/bandwidth roofline (uncalibrated; relative rankings)
 		light: *lightKV,
@@ -933,6 +974,13 @@ func main() {
 		pb, _ := json.MarshalIndent(s.programRecords(), "", "  ")
 		if err := os.WriteFile(*dumpPrograms, pb, 0o644); err != nil {
 			fmt.Fprintln(os.Stderr, "write dump-programs error:", err)
+			os.Exit(1)
+		}
+	}
+	if *dumpWaits != "" {
+		wb, _ := json.Marshal(s.requestWaitsMs())
+		if err := os.WriteFile(*dumpWaits, wb, 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, "write dump-waits error:", err)
 			os.Exit(1)
 		}
 	}

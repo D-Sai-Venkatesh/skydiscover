@@ -2,8 +2,9 @@
 __pycache__/
 *.pyc
 *.exe
-# regenerable per-program dumps (sim --dump-programs output)
+# regenerable per-program / per-request dumps (sim --dump-* output)
 analysis/*_programs.json
+analysis/*_waits.json
 # raw HuggingFace shards (~940MB) downloaded on demand to REGENERATE the full
 # trace; the preprocessed traces/sessions_full.json (all programs) is committed.
 traces/raw_full/
