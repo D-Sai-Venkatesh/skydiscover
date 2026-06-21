@@ -5,18 +5,20 @@ max_iterations: 100
 checkpoint_interval: 10
 max_solution_length: 60000
 
-# LLM pool. Fill in your endpoint/keys (env vars are expanded). The example
-# mirrors the IBM litellm gateway used by the circle_packing_go benchmark.
+# LLM pool. Uses the IBM RITS deepseek-v4-flash endpoint; the api_key (RITS_API_KEY
+# env var) is sent as both the bearer token and the RITS_API_KEY header.
 llm:
-  api_base: "${LITELLM_API_BASE}"
+  api_base: "https://inference-3scale-apicast-production.apps.rits.fmaas.res.ibm.com/deepseek-v4-flash/v1"
   temperature: null
   models:
-    - name: "aws/claude-opus-4-7"
-      api_base: "${LITELLM_API_BASE}"
-      api_key: "${LITELLM_API_KEY}"
+    - name: "deepseek-ai/DeepSeek-V4-Flash"
+      api_base: "https://inference-3scale-apicast-production.apps.rits.fmaas.res.ibm.com/deepseek-v4-flash/v1"
+      api_key: "${RITS_API_KEY}"
       weight: 1.0
+      timeout: 1200   # at MODEL level too -- propagates to the per-model LLM client
+                      # (evaluator_models/guide_models auto-inherit a copy of models)
   max_tokens: 16384
-  timeout: 600
+  timeout: 1200
 
 prompt:
   system_message: |
@@ -74,10 +76,15 @@ prompt:
 
 evaluator:
   evaluation_file: "evaluator.py"
-  timeout: 900
+  timeout: 1200
   cascade_evaluation: false
 
 monitor:
   enabled: true
   port: 8765
   host: "127.0.0.1"
+  # AI summary via the same RITS deepseek-v4-flash endpoint (key sent as bearer +
+  # RITS_API_KEY header).
+  summary_model: "deepseek-ai/DeepSeek-V4-Flash"
+  summary_api_base: "https://inference-3scale-apicast-production.apps.rits.fmaas.res.ibm.com/deepseek-v4-flash/v1"
+  summary_api_key: "${RITS_API_KEY}"

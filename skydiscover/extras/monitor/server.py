@@ -743,7 +743,7 @@ class MonitorServer:
 
     def _call_program_summary_api(self, prompt_data: Dict[str, str]) -> str:
         """Call LLM for per-program summary (blocking, runs in executor)."""
-        return self._call_llm_api(prompt_data, max_tokens=2048, timeout=120)
+        return self._call_llm_api(prompt_data, max_tokens=2048, timeout=1200)
 
     async def _trigger_summary(self) -> None:
         """Trigger async AI summary generation."""
@@ -1015,7 +1015,7 @@ class MonitorServer:
         return {"system": system, "user": "\n".join(parts)}
 
     def _call_llm_api(
-        self, prompt_data: Dict[str, str], max_tokens: int = 8192, timeout: int = 180
+        self, prompt_data: Dict[str, str], max_tokens: int = 8192, timeout: int = 1200
     ) -> str:
         """Call OpenAI-compatible API (blocking, runs in executor thread)."""
         url = f"{self._summary_api_base}/chat/completions"
@@ -1036,6 +1036,8 @@ class MonitorServer:
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {self._summary_api_key}",
+                # RITS auth: also send the key as the RITS_API_KEY header (mirrors llm/openai.py).
+                "RITS_API_KEY": self._summary_api_key,
             },
             method="POST",
         )

@@ -88,6 +88,10 @@ class OpenAILLM(LLMInterface):
                 base_url=self.api_base,
                 timeout=self.timeout,
                 max_retries=max_retries,
+                default_headers={
+                    # RITS auth: send the configured api_key as the RITS_API_KEY header.
+                    "RITS_API_KEY": self.api_key or "",
+                },
             )
 
         if not hasattr(logger, "_initialized_models"):

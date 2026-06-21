@@ -161,7 +161,7 @@ class LLMConfig(LLMModelConfig):
     max_tokens: int = 32000
 
     # Request parameters
-    timeout: int = 600
+    timeout: int = 1200
     retries: int = 3
     retry_delay: int = 5
 
@@ -545,9 +545,9 @@ class MonitorConfig:
     max_solution_length: int = 10000
 
     # AI summary settings
-    summary_model: str = "gpt-5-mini"
-    summary_api_key: Optional[str] = None  # Falls back to OPENAI_API_KEY
-    summary_api_base: str = _PROVIDERS["openai"][0]
+    summary_model: str = "deepseek-ai/DeepSeek-V4-Flash"
+    summary_api_key: Optional[str] = None  # Falls back to OPENAI_API_KEY (or RITS_API_KEY in config)
+    summary_api_base: str = "https://inference-3scale-apicast-production.apps.rits.fmaas.res.ibm.com/deepseek-v4-flash/v1"
     summary_top_k: int = 3
     summary_interval: int = 0  # Auto-generate every N programs (0 = manual)
 
