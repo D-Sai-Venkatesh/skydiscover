@@ -28,23 +28,34 @@ prompt:
     signatures, the `OnCompleted` cost math, imports, and the clock seam — is
     fixed and will be restored if you touch it.
 
-    What the block does: for every active program (tenant) you are given an
-    `entries` map of its attained `service` (time-decayed weighted tokens
-    consumed) and head-of-queue wait `headWaitMs`, plus the per-band min/max of
-    each (for normalization). Fill `scores[id]` for each program — higher means
-    dispatch sooner. A fixed, deterministic arg-max (outside the block) then
-    selects the highest-scoring program's queue, so you cannot break determinism.
+    The block fills `scores[id]` for each active program (tenant) — higher means
+    dispatch sooner. A fixed, deterministic arg-max (outside the block) then picks
+    the highest-scoring program's queue. You are NOT limited to reweighting the two
+    default features; design any policy you like. What you can use inside the block:
+      - `entries[id]` — a convenience map of each candidate's attained `service`
+        (time-decayed weighted tokens consumed) and head-of-queue wait `headWaitMs`,
+        plus the per-band `minService/maxService` and `minWait/maxWait` ranges.
+      - `queues[id]` — the RAW QueueInfo. Derive NEW features from it:
+        `queues[id].Len`, `queues[id].Queue.PeekHead().EnqueueTime()`, and
+        `queues[id].Metrics` → `InFlight()`, `AverageWaitTime()`, `DispatchedCount()`,
+        `LastCompletionTime()`.
+      - `s.evolveState` — a `sync.Map` scratch field you MAY use to invent and
+        persist NEW state across Pick calls (per-program history, EWMAs, counters,
+        last-seen times, ...). Store any value type you define.
+      - local helper closures (`f := func(...) ... {}`) defined inside the block.
 
     Goal: minimize the p99 (and mean) per-program QUEUE WAIT while maximizing
-    fairness measured as Jain's index over per-program average wait. Lower
-    attained service and longer head-of-queue wait should generally raise a
-    program's score, but the exact policy is yours to discover. The evaluator
-    compiles your Pick into the real plugin and runs a discrete-event simulator;
-    higher combined_score is better.
+    fairness = Jain's index over per-program average wait. Lower attained service
+    and longer head-of-queue wait generally help, but the policy is yours to
+    discover. The evaluator compiles your Pick into the real plugin and runs a
+    discrete-event simulator; higher combined_score is better.
 
-    Constraints: side-effect-free; never block or loop forever; set a finite
-    score for every program in `entries` (omit one only to never dispatch it).
-    Do not call time.Now()/time.Since() and do not import new packages.
+    Constraints: keep it DETERMINISTIC — a program's score must depend only on the
+    inputs/state (no Go-map-iteration-order effects; if you use `s.evolveState`,
+    update it order-independently so two same-seed runs match). Never block or loop
+    forever; set a finite score for every program in `entries` (omit one only to
+    never dispatch it). Do not call `time.Now()`/`time.Since()` and do not import
+    new packages (`sync`, `math`, `sort` are already imported).
 
 evaluator:
   evaluation_file: "evaluator.py"
