@@ -1,0 +1,57 @@
+language: go
+file_suffix: ".go"
+diff_based_generation: true
+max_iterations: 100
+checkpoint_interval: 10
+max_solution_length: 60000
+
+# LLM pool. Fill in your endpoint/keys (env vars are expanded). The example
+# mirrors the IBM litellm gateway used by the circle_packing_go benchmark.
+llm:
+  api_base: "${LITELLM_API_BASE}"
+  temperature: null
+  models:
+    - name: "aws/claude-opus-4-7"
+      api_base: "${LITELLM_API_BASE}"
+      api_key: "${LITELLM_API_KEY}"
+      weight: 1.0
+  max_tokens: 16384
+  timeout: 600
+
+prompt:
+  system_message: |
+    You are optimizing a scheduling policy for the llm-d inference gateway's
+    "program-aware" fairness plugin (the LAS strategy), written in Go.
+
+    You may ONLY modify the code between `// EVOLVE-BLOCK-START` and
+    `// EVOLVE-BLOCK-END` inside `LASStrategy.Pick`. Everything else — method
+    signatures, the `OnCompleted` cost math, imports, and the clock seam — is
+    fixed and will be restored if you touch it.
+
+    What the block does: for every active program (tenant) you are given an
+    `entries` map of its attained `service` (time-decayed weighted tokens
+    consumed) and head-of-queue wait `headWaitMs`, plus the per-band min/max of
+    each (for normalization). Fill `scores[id]` for each program — higher means
+    dispatch sooner. A fixed, deterministic arg-max (outside the block) then
+    selects the highest-scoring program's queue, so you cannot break determinism.
+
+    Goal: minimize the p99 (and mean) per-program QUEUE WAIT while maximizing
+    fairness measured as Jain's index over per-program average wait. Lower
+    attained service and longer head-of-queue wait should generally raise a
+    program's score, but the exact policy is yours to discover. The evaluator
+    compiles your Pick into the real plugin and runs a discrete-event simulator;
+    higher combined_score is better.
+
+    Constraints: side-effect-free; never block or loop forever; set a finite
+    score for every program in `entries` (omit one only to never dispatch it).
+    Do not call time.Now()/time.Since() and do not import new packages.
+
+evaluator:
+  evaluation_file: "evaluator.py"
+  timeout: 900
+  cascade_evaluation: false
+
+monitor:
+  enabled: true
+  port: 8765
+  host: "127.0.0.1"

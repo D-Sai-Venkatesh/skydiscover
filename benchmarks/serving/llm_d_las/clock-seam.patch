@@ -1,0 +1,118 @@
+# clock-seam + deterministic-arg-max over llm-d-router@48b7dff; simclock.go is untracked.
+
+diff --git a/pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/plugin.go b/pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/plugin.go
+index 50df760..dc62a9e 100644
+--- a/pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/plugin.go
++++ b/pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/plugin.go
+@@ -138,7 +138,7 @@ func (p *ProgramAwarePlugin) getOrCreateMetrics(programID string) *ProgramMetric
+ 	}
+ 	// Seed lastCompletionTime so a program seen but never completing still
+ 	// becomes evictable after ttl.
+-	fresh := &ProgramMetrics{lastCompletionTime: time.Now()}
++	fresh := &ProgramMetrics{lastCompletionTime: nowFunc()}
+ 	actual, _ := p.programMetrics.LoadOrStore(programID, fresh)
+ 	if m, ok := actual.(*ProgramMetrics); ok {
+ 		return m
+@@ -216,7 +216,7 @@ func (p *ProgramAwarePlugin) ResponseBody(_ context.Context, request *fwksched.I
+ 	metrics := p.getOrCreateMetrics(id)
+ 
+ 	p.getStrategy().OnCompleted(metrics, request, response)
+-	metrics.RecordCompletion(time.Now())
++	metrics.RecordCompletion(nowFunc())
+ }
+ 
+ func (p *ProgramAwarePlugin) runEviction(ctx context.Context, interval, ttl time.Duration) {
+@@ -235,7 +235,7 @@ func (p *ProgramAwarePlugin) runEviction(ctx context.Context, interval, ttl time
+ // evictIdle is best-effort: a request landing strictly after the gate can
+ // recreate a freshly-deleted entry via getOrCreateMetrics.
+ func (p *ProgramAwarePlugin) evictIdle(ttl time.Duration) {
+-	now := time.Now()
++	now := nowFunc()
+ 	p.programMetrics.Range(func(key, value any) bool {
+ 		m, ok := value.(*ProgramMetrics)
+ 		if !ok {
+diff --git a/pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/programmetrics.go b/pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/programmetrics.go
+index 089a0ce..ac0188f 100644
+--- a/pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/programmetrics.go
++++ b/pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/programmetrics.go
+@@ -24,7 +24,7 @@ func (m *ProgramMetrics) RecordDispatched(enqueueTime time.Time) {
+ 	if enqueueTime.IsZero() {
+ 		return
+ 	}
+-	waitMs := float64(time.Since(enqueueTime).Milliseconds())
++	waitMs := float64(nowFunc().Sub(enqueueTime).Milliseconds())
+ 	m.mu.Lock()
+ 	defer m.mu.Unlock()
+ 	m.waitCount++
+diff --git a/pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/strategy_las.go b/pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/strategy_las.go
+index 0c9f96b..e8a8eae 100644
+--- a/pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/strategy_las.go
++++ b/pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/strategy_las.go
+@@ -2,6 +2,7 @@ package programaware
+ 
+ import (
+ 	"math"
++	"sort"
+ 	"sync"
+ 	"time"
+ 
+@@ -38,7 +39,7 @@ func (s *lasState) AddService(cost float64) float64 {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+ 	s.attainedService += cost
+-	s.decayAnchor = time.Now()
++	s.decayAnchor = nowFunc()
+ 	return s.attainedService
+ }
+ 
+@@ -110,7 +111,7 @@ func (s *LASStrategy) Pick(_ int, queues map[string]QueueInfo) flowcontrol.FlowQ
+ 	minService, maxService := 0.0, 0.0
+ 	minWait, maxWait := 0.0, 0.0
+ 	first := true
+-	now := time.Now()
++	now := nowFunc()
+ 
+ 	for id, qi := range queues {
+ 		if qi.Metrics == nil {
+@@ -131,7 +132,7 @@ func (s *LASStrategy) Pick(_ int, queues map[string]QueueInfo) flowcontrol.FlowQ
+ 		service := st.Service()
+ 		var headWaitMs float64
+ 		if head := qi.Queue.PeekHead(); head != nil {
+-			headWaitMs = float64(time.Since(head.EnqueueTime()).Milliseconds())
++			headWaitMs = float64(nowFunc().Sub(head.EnqueueTime()).Milliseconds())
+ 		}
+ 
+ 		entries[id] = entry{service: service, headWaitMs: headWaitMs}
+@@ -152,16 +153,26 @@ func (s *LASStrategy) Pick(_ int, queues map[string]QueueInfo) flowcontrol.FlowQ
+ 		return nil
+ 	}
+ 
+-	var best flowcontrol.FlowQueueAccessor
+-	bestScore := math.Inf(-1)
+-
++	scores := make(map[string]float64, len(entries))
+ 	for id, e := range entries {
+ 		// Invert service: lower attained service → higher score.
+ 		normService := 1 - rangeNormalize(e.service, minService, maxService)
+ 		normWait := rangeNormalize(e.headWaitMs, minWait, maxWait)
+-		score := s.weightService*normService + s.weightHeadWait*normWait
+-		if score > bestScore {
+-			bestScore = score
++		scores[id] = s.weightService*normService + s.weightHeadWait*normWait
++	}
++
++	// Deterministic arg-max over sorted ids: Go map iteration is randomized, so
++	// without a stable order equal-score programs would be picked nondeterministically.
++	ids := make([]string, 0, len(scores))
++	for id := range scores {
++		ids = append(ids, id)
++	}
++	sort.Strings(ids)
++	var best flowcontrol.FlowQueueAccessor
++	bestScore := math.Inf(-1)
++	for _, id := range ids {
++		if scores[id] > bestScore {
++			bestScore = scores[id]
+ 			best = queues[id].Queue
+ 		}
+ 	}

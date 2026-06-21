@@ -1,0 +1,255 @@
+# llm-d LAS fairness — evolve `Pick` with a discrete-event simulator
+
+Evolve the **scheduling logic of the real llm-d-router LAS fairness plugin**
+(`pkg/epp/framework/plugins/flowcontrol/fairness/program-aware`) with
+skydiscover, scoring each candidate on a fast, deterministic discrete-event
+simulator (DES) instead of slow real benchmarks.
+
+The candidate program is the plugin's `strategy_las.go`. Only the scoring policy
+inside `LASStrategy.Pick` (the `// EVOLVE-BLOCK`) is mutated; the simulator
+compiles that **exact code** into the real plugin and drives its real lifecycle
+hooks (`Pick` → `PreRequest` → `ResponseBody`) over a multi-tenant workload.
+
+---
+
+## Status at a glance
+
+This is built milestone-first. **What works today is M0–M3b**: the loop, paged
+KV cache + continuous-batching engine (parametric roofline), and real-trace
+replay as a per-session **causal DAG**. The full FLOPs roofline (M2c) and the
+Docker `ContainerizedEvaluator` for scaled evolution (M4) are the remaining
+milestones.
+
+| Part | Status | Notes |
+|---|---|---|
+| Clock seam (sim-time injection into the plugin) | ✅ done | `simclock.go` + 7 call sites; package tests still pass |
+| Build the real seamed plugin natively (no CGO) | ✅ done | `go test` green on `golang:1.25.11` |
+| Sim driver drives real `Pick`/`PreRequest`/`ResponseBody` | ✅ done | `sim/main.go` via the factory + repo mocks |
+| Determinism (same seed → identical metrics) | ✅ done | verified |
+| Leverage (LAS vs FCFS vs SJF move the metrics) | ✅ done | M1 probe |
+| Evaluator contract (re-splice + `-overlay` build + score) | ✅ done | `evaluator.py`; broken candidates fail safe to score 0 |
+| Objective: p99 queue-wait + Jain wait-fairness (smooth) | ✅ done | `objective.yaml` |
+| **Engine: KV cache + continuous batching** | ✅ **M2b done** | `sim/main.go`: batched engine, KV-gated admission, closed-loop multi-turn sessions |
+| **KV cache (paged, LRU, prefix reuse)** | ✅ **wired in + unit-tested** | `sim/kvcache.go`; gates admission + prefix hits cut prefill; `go test -run KVCache` green |
+| **Roofline timing (Qwen3-30B-A3B / 4×H100)** | 🟡 **parametric** | prefill compute-bound + decode memory-bound × batch (uncalibrated); full FLOPs port (BLIS `sim/latency`) = M2c |
+| **Real trace replay (`Exgentic/agent-llm-traces`)** | ✅ **M3b done** | `make_trace.py` → per-session **causal DAG** (output→input/tool edges, transitive reduction, temporal fallback, `shared`/`output`/`unique` input segments); `sim --trace` replays the DAG with segment-driven KV reuse + parallel-branch concurrency |
+| Containerized eval (Docker, parallel scale) | ❌ **M-later** | `golang:1.25.11` image + `ContainerizedEvaluator` |
+
+> **KV cache (M2b, done):** the paged KV cache (`sim/kvcache.go` — blocks, LRU
+> eviction, hierarchical prefix-hash reuse, modeled on BLIS/vLLM) is **wired into
+> the engine**: admission is gated by free blocks (back-pressure → admission
+> stalls under pressure) and prefix-cache hits reduce prefill work. The engine
+> does continuous batching (`--max-batch`) over a closed-loop multi-turn workload
+> (`--concurrent` sessions whose turns share a growing token prefix, so reuse
+> fires). The **timing is a *parametric* roofline** (prefill compute-bound,
+> decode memory-bound × batch) with **uncalibrated** Qwen3-30B-A3B/4×H100
+> ballpark coefficients — so latencies are *relative rankings*, not physical. A
+> full FLOPs/bandwidth roofline (port of BLIS `sim/latency`) is M2c.
+
+---
+
+## Layout
+
+```
+benchmarks/serving/llm_d_las/
+├── README.md            # this file
+├── strategy_las.go      # SEED candidate = real plugin Pick + clock seam + EVOLVE-BLOCK
+├── evaluator.py         # skydiscover evaluator: re-splice → overlay-build → run sim → score
+├── objective.yaml       # combined_score definition (read by evaluator.py, not skydiscover)
+├── config.yaml          # skydiscover run config (LLM, prompt, evaluator)
+├── clock-seam.patch     # the wall-clock→nowFunc diff applied to the pinned clone
+├── make_trace.py        # HF parquet → per-session causal-DAG sessions.json (M3b)
+├── traces/              # raw parquet shards + preprocessed sessions{,_harness}.json
+└── sim/                 # the discrete-event simulator (Go module)
+    ├── go.mod           # replace github.com/llm-d/llm-d-router => <pinned clone>
+    ├── main.go          # DES driver: DAG workload, event loop, cadence, metrics
+    ├── kvcache.go       # paged KV cache (blocks, LRU, prefix-hash reuse)
+    ├── kvcache_test.go  # KV unit test (M2b)
+    └── dag_test.go      # DAG-engine tests: branch overlap, serialization, segment id-reuse (M3b)
+```
+
+Sibling clones (one level above the skydiscover repo), pinned:
+`../llm-d-router @48b7dffe` · `../inference-sim @d059008f` (BLIS) ·
+`../inference-perf @f6a819e9`.
+
+---
+
+## How it works
+
+1. **Clock seam** — the real plugin reads `time.Now()`/`time.Since()` in `Pick`,
+   decay, metrics and eviction. In a DES, sim-time ≠ wall-clock, so those reads
+   are routed through a package-level `nowFunc` (`simclock.go`,
+   `programaware.SetNowFunc`). This is the only change to upstream logic
+   ("exact logic with an injected clock"); the diff is `clock-seam.patch`.
+2. **Driver** (`sim/main.go`) constructs the real plugin via
+   `ProgramAwarePluginFactory(..., nil)` and drives the public interfaces
+   (`FairnessPolicy.Pick`, `PreRequest`, `ResponseBodyProcessor.ResponseBody`)
+   using the repo's `flowcontrol/mocks`. A discrete-event loop replays a
+   multi-tenant arrival stream into a single-server engine; the saturation gate
+   (`running >= capacity`) mirrors the real controller's stop-when-saturated
+   dispatch, one request per cycle.
+3. **Evaluator** (`evaluator.py`) re-splices ONLY the candidate's EVOLVE-BLOCK
+   into the pristine seed (so signatures / `OnCompleted` / the seam can't be
+   broken — the `OnCompleted(100,50)=>200` oracle holds by construction), then
+   builds the driver with `go run -overlay=...` mapping the candidate over the
+   clone's `strategy_las.go`. The shared clone is never mutated → concurrent
+   evaluations are race-free. It runs several seeds and aggregates.
+
+Only the three hooks + `LASStrategy` are real code; the dispatch cadence,
+saturation detector and engine are faithful **models**.
+
+---
+
+## Prerequisites
+
+- **Go 1.25.11** (matches `llm-d-router` `go.mod`; built natively, no CGO).
+- The three sibling clones above (already cloned & pinned).
+- **Python 3.12 + PyYAML** for `evaluator.py` (`pip install pyyaml`).
+- For the full skydiscover loop: the skydiscover Python env + an LLM endpoint
+  (`LITELLM_API_BASE`, `LITELLM_API_KEY`).
+
+Set `GO_BIN` to your go binary if `go` isn't on `PATH` (native Windows dev used
+`GO_BIN=/c/Users/surya/sdk/go/bin/go.exe`).
+
+---
+
+## Usage
+
+### 0. Build the trace (once)
+```bash
+# HF parquet shards in traces/raw/ → per-session causal-DAG sessions.json.
+python make_trace.py --program-key harness --out traces/sessions_harness.json
+# --program-key {session_id|harness|benchmark};  session_id = no Pick leverage,
+# harness (3 programs) = leverage. objective.yaml points at sessions_harness.json.
+```
+
+### 1. Run the simulator directly
+```bash
+cd sim
+TR=../traces/sessions_harness.json
+go run . --picker=las  --trace=$TR --seed=1   # the real plugin over the real DAG
+go run . --picker=fcfs --trace=$TR --seed=1   # baseline: first-come-first-served
+go run . --picker=sjf  --trace=$TR --seed=1   # baseline: shortest-job-first
+go run . --picker=las  --seed=1               # synthetic closed-loop workload (no trace)
+# flags: --picker --seed --trace --max-batch --concurrent --kv-blocks --block-size
+#        --sessions-per-tenant --turns (synthetic only) --out=<file>
+```
+Prints metrics JSON: `queue_wait_ms_{mean,p50,p99}`, `jain_wait`, `kv_hit_rate`,
+`admission_stalls`, `throughput_rps`, `by_tenant_avg_wait_ms`.
+
+### 2. Score one candidate (the skydiscover contract)
+```bash
+GO_BIN=/path/to/go python evaluator.py strategy_las.go    # baseline seed
+GO_BIN=/path/to/go python evaluator.py /tmp/candidate.go  # any candidate
+```
+Returns `{combined_score, validity, seed*_p99_wait_ms, seed*_jain_wait, ...}`.
+Missing markers / compile errors / runtime failures → `combined_score: 0.0` with
+an `error`.
+
+### 3. Run the evolution
+```bash
+cd <skydiscover repo root>
+export LITELLM_API_BASE=... LITELLM_API_KEY=...
+skydiscover-run benchmarks/serving/llm_d_las/strategy_las.go \
+                benchmarks/serving/llm_d_las/evaluator.py \
+                -c benchmarks/serving/llm_d_las/config.yaml -s adaevolve
+```
+
+### 4. Sanity checks
+```bash
+# Determinism: two same-seed runs are identical
+cd sim && go run . --picker=las --seed=1 >a && go run . --picker=las --seed=1 >b && diff a b && echo OK
+# Oracle + plugin invariants: the real package tests (incl. OnCompleted=>200)
+cd ../../../../llm-d-router && go test ./pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/...
+```
+
+---
+
+## Configuration
+
+- **`objective.yaml`** (read by `evaluator.py`): `latency_scale_ms`,
+  `jain_floor`, `w_latency`, `w_fairness`, `seeds`, and `sim` knobs
+  (`n`, `capacity`, `mean_inter_us`).
+  `combined_score = (scale/(scale+p99wait))^w_latency · smoothstep(jain; floor,1)^w_fairness`.
+  Smooth (no hard gates) so the optimizer always has a gradient.
+- **`config.yaml`** (skydiscover): LLM pool, prompt, `evaluator.evaluation_file`,
+  timeouts. Objective lives in `objective.yaml` because skydiscover drops unknown
+  top-level config keys.
+- **`sim/main.go` flags**: workload size/shape and engine concurrency.
+
+---
+
+## What the metrics mean
+
+- **queue_wait** = time a request waits between enqueue and dispatch. This is
+  the quantity `Pick` controls; it is the optimization target.
+- **jain_wait** = Jain's fairness index over per-tenant *average* wait — the
+  exact metric the real plugin computes (`computeFairnessIndex`). 1.0 = perfectly
+  fair, → 0 = one tenant starved.
+- **throughput** is engine-bound (not a `Pick` lever) — reported for context.
+
+Example (M2b, KV + batching, 64 sessions / batch 8): default LAS scores
+`combined ≈ 0.007` (p99 wait ≈ 9.5 s, Jain ≈ 0.58, KV hit ≈ 0.22 — it favours a
+low-service tenant, hurting the tail/fairness but improving cache locality); a
+one-line reweight toward head-wait scores `combined ≈ 0.35` (p99 wait ≈ 1.9 s,
+Jain ≈ 0.99). Evolution climbs this gap. Note the scheduler↔KV-locality coupling:
+`Pick` affects the KV hit rate (LAS 0.22 vs FCFS 0.05), a real tradeoff to explore.
+
+---
+
+## Roadmap
+
+- **M0 — prove the loop** ✅ : clock seam + drive the real plugin + toy engine +
+  deterministic metrics, wired to the evaluator.
+- **M1 — objective + leverage** ✅ : queue-wait + Jain; LAS vs FCFS vs SJF probe.
+- **M2b — engine** ✅ : paged KV cache (LRU + prefix reuse) wired into a
+  continuous-batching engine over a closed-loop multi-turn workload; parametric
+  roofline timing. KV-gated admission + scheduler↔cache-locality coupling.
+- **M2c — full roofline** ⏭ **next** : port BLIS `sim/latency` (FLOPs/bandwidth,
+  FP8/TP/MoE-aware) + GPU+CPU KV tier; profile Qwen3-30B-A3B / Llama-3.1-70B on
+  4×H100 (uncalibrated, ranking-relative).
+- **M3a — real workload** ✅ : `make_trace.py` turned the HF parquet into a
+  sequential per-session turn list with real token counts + inter-turn think
+  time. **Finding:** with `program=session_id` (137 short flows) `Pick` has ~no
+  leverage (LAS ≈ FCFS); with `program=harness` (3 tenants) leverage returns.
+- **M3b — full causal DAG** ✅ : `make_trace.py` now builds a per-session
+  **causal dependency DAG** — a scoped port of inference-perf's
+  `otel_trace_to_replay_graph`: causal edges (predecessor output text injected
+  into a successor's prompt, or matching tool-call ids), **transitive reduction**
+  (collapses the accumulating chat history to direct edges), **temporal fallback**
+  (closest non-overlapping earlier call), and message-level **input segments**
+  (`shared` = identical leading prefix → KV hit; `output` = injected predecessor
+  output; `unique` = new content). `sim/main.go` replays the DAG: an event arrives
+  when **all** its predecessors complete + `wait_us`, so independent branches
+  overlap and chains serialize; the engine materializes each event's token-id
+  stream from its segments (shared → source input-prefix ids, output → source
+  generated-output ids, unique → fresh) so KV prefix reuse reflects the real
+  conversation. Verified by `sim/dag_test.go` (diamond overlap, chain
+  serialization, segment id-reuse) + the M2b KV test. **Data note:** the 3
+  available shards are empirically **linear** accumulating conversations (834
+  events, 697 causal edges, 0 temporal, 0 branches), so the parallel-branch /
+  tool-fan-out machinery is exercised on `dag_test.go` fixtures rather than on
+  these shards — it is faithful, general capability for branchier traces (the
+  full 1,781-row dataset / future traces). **Use `--program-key harness` for
+  evolution** (objective.yaml points at `traces/sessions_harness.json`): LAS p99
+  ≈ 1.39 s / Jain 0.72 vs FCFS 1.55 s / 0.82 vs SJF 1.43 s / 0.85 — a real
+  latency↔fairness↔KV-locality tradeoff for `Pick` to explore.
+- **Determinism note:** `Pick` was restructured so the EVOLVE-BLOCK only computes
+  a per-program score and a fixed sorted arg-max selects the winner — otherwise
+  Go map order makes equal-score ties (common at t=0) nondeterministic.
+- **M4 — scale** : `golang:1.25.11` Docker image + skydiscover
+  `ContainerizedEvaluator` for parallel evaluation on the Mac; full evolution
+  runs and winner validation.
+
+---
+
+## Caveats
+
+- **Uncalibrated / toy engine today** → results are *relative rankings* of
+  candidates, not absolute latencies. Real physics arrives in M2.
+- Only the 3 hooks + `LASStrategy` are real code; cadence / saturation detector /
+  engine are models.
+- Trace tokens (M3) come from foreign tokenizers replayed on the profile model;
+  bias largely cancels in relative ranking.
+- All four repos are Apache-2.0; copied/ported files retain their headers and a
+  NOTICE credits llm-d-router and inference-sim.

@@ -1,0 +1,32 @@
+# M0 objective for evolving the LAS Pick scoring policy.
+# Self-contained (no baseline file needed): combined_score in [0,1], higher = better.
+#   latency_score  = latency_scale_ms / (latency_scale_ms + p99_queue_wait_ms)   (lower wait -> higher)
+#   fairness_score = smoothstep(jain_wait; jain_floor -> 1.0)                     (fairer -> higher)
+#   combined       = latency_score^w_latency * fairness_score^w_fairness
+# Read by evaluator.py itself (NOT skydiscover's config.yaml, which drops unknown top-level keys).
+latency_scale_ms: 1000.0
+# Per-program Jain over average wait. Using the harness trace (3 programs) the
+# index sits ~0.7-0.85, so a 0.5 floor keeps the baseline off the floor while
+# giving the fairness term real gradient in both directions. (With
+# program=session_id there are 137 single-flow programs and Pick has ~no
+# leverage -- LAS==FCFS -- so the harness trace is used for evolution.)
+jain_floor: 0.5
+w_latency: 1.0
+w_fairness: 1.0
+
+# Evaluate over multiple seeds (seed shuffles session activation order in trace
+# mode) and aggregate (mean) so one ordering can't be overfit.
+seeds: [1, 2, 3]
+
+# Real Exgentic trace (causal-DAG schema, program=harness for Pick leverage),
+# relative to this dir. Comment out to use the synthetic workload.
+# Build it with: python make_trace.py --program-key harness --out traces/sessions_harness.json
+trace: traces/sessions_harness.json
+
+sim:
+  max_batch: 8
+  concurrent: 64
+  sessions_per_tenant: 64
+  turns: 4
+  kv_blocks: 1024
+  block_size: 16

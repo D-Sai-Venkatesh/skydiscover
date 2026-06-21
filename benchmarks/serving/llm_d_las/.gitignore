@@ -1,0 +1,4 @@
+# build artifacts / caches (not source)
+__pycache__/
+*.pyc
+*.exe
