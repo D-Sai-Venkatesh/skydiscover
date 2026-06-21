@@ -179,30 +179,35 @@ cd sim && go run . --picker=las --seed=1 >a && go run . --picker=las --seed=1 >b
 cd ../../../../llm-d-router && go test ./pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/...
 ```
 
-### 5. Per-program CDF plots
+### 5. Per-program CDF plots (over ALL programs, by default)
 ```bash
-# Dump one record per program (with program=session_id, one program = one agent
-# run), then plot CDFs of per-program time over ALL programs + grouped by quartile
-# of #requests. Default metric is wall_ms = TOTAL client-side time (first request
-# -> last response, incl. inter-turn think). Use --field e2e_ms for serving-only
-# latency (queue+prefill+decode), --group fixed for fixed request-count buckets.
-cd sim && go run . --picker=las --trace=../traces/sessions.json \
-  --profile=qwen3-30b-a3b-4xh100 --concurrent=64 --max-batch=8 --kv-blocks=4096 \
-  --dump-programs=../analysis/qwen3_programs.json
-cd ../analysis && python plot_programs_cdf.py --in qwen3_programs.json \
-  --out qwen3_cdf.png --title "Qwen3-30B-A3B / 4xH100"   # needs matplotlib
+# One command: run the DES over ALL 1,781 programs (traces/sessions_full.json,
+# committed) and plot the per-program CDF of total client-side time -- overall and
+# grouped by quartile of #requests. Needs matplotlib.
+cd analysis && ./run_cdf.sh                      # default profile qwen3-30b-a3b-4xh100
+cd analysis && ./run_cdf.sh llama-3.1-70b-4xh100 # any profile
+# env: GO_BIN (default "go"), PYTHON (default "python")
 ```
-The script works for any `--profile` (swap the dump and `--title`).
-
-**Full corpus (all 1,781 programs).** The repo ships 3 curated shards (137 programs).
-To run over the whole HuggingFace dataset, download all 39 shards, build the trace,
-and run with `--light-kv` — the full contexts (median ~26k, max ~178k tokens) make
-the per-token KV id materialization+hashing infeasible (~10 GB), so `--light-kv`
+This writes `analysis/<profile>_cdf.png` (e.g. `qwen3-30b-a3b-4xh100_cdf.png`).
+`run_cdf.sh` uses `--light-kv`: the full contexts (median ~26k, max ~178k tokens)
+make per-token KV id materialization+hashing infeasible (~10 GB), so `--light-kv`
 derives the KV-reused prefix from the trace segments instead (no id streams, ample
 KV assumed). It reproduces full-mode timing exactly where contexts are small enough
-that full mode never evicts. `qwen3_full_cdf.png` was made this way (median total
-client time 113 s; quartile medians 48 / 92 / 148 / 369 s for 2–7 / 7–13 / 13–27 /
-27–151 requests). The 39 shards (~940 MB) are gitignored.
+that full mode never evicts. Example (Qwen3-30B-A3B / 4xH100): median total client
+time **113 s**, p90 422 s, p99 899 s; quartile-by-#requests medians 48 / 92 / 148 /
+369 s for 2–7 / 7–13 / 13–27 / 27–151 requests.
+
+The plotter is also usable directly for other views:
+```bash
+python plot_programs_cdf.py --in <dump>.json --out x.png \
+  --field e2e_ms   # serving-only latency (queue+prefill+decode) instead of total
+  --group fixed     # fixed request-count buckets instead of quartiles
+```
+
+**Data:** `traces/sessions_full.json` (all 1,781 programs, 8.3 MB) is committed, so
+the full-corpus run needs no download. To regenerate it (or after changing
+`make_trace.py`), run `analysis/download_full_dataset.sh` (fetches the 39 raw
+HuggingFace shards, ~940 MB, gitignored, then rebuilds the trace).
 
 ---
 

@@ -4,6 +4,6 @@ __pycache__/
 *.exe
 # regenerable per-program dumps (sim --dump-programs output)
 analysis/*_programs.json
-# full dataset (39 shards, ~12MB) downloaded on demand for full-corpus analysis
+# raw HuggingFace shards (~940MB) downloaded on demand to REGENERATE the full
+# trace; the preprocessed traces/sessions_full.json (all programs) is committed.
 traces/raw_full/
-analysis/sessions_full.json
