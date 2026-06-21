@@ -226,6 +226,15 @@ func (c *kvCache) release(reqID string) {
 
 func (c *kvCache) usedBlocks() int { return c.total - c.freeCnt }
 
+// utilization is the fraction of KV blocks in use (the saturation detector's
+// KVCacheUsagePercent signal).
+func (c *kvCache) utilization() float64 {
+	if c.total == 0 {
+		return 0
+	}
+	return float64(c.usedBlocks()) / float64(c.total)
+}
+
 func (c *kvCache) hitRate() float64 {
 	t := c.hits + c.misses
 	if t == 0 {

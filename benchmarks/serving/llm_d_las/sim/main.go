@@ -104,7 +104,8 @@ type req struct {
 	evIdx int
 
 	enqueueUs    int64
-	dispatchUs   int64
+	dispatchUs   int64 // flow-control dispatch time (Pick chose it; flow-queue wait ends)
+	runStartUs   int64 // pod admitted it to the running batch (service starts)
 	completeUs   int64
 	coveredToks  int // prompt tokens served from KV prefix cache
 	batchAtAdmit int
@@ -318,6 +319,17 @@ type evKind int
 const (
 	evArrival evKind = iota
 	evCompletion
+	evDispatch // flow-control dispatch cycle (one Pick), re-armed like the real controller
+)
+
+// Saturation detector (utilization detector, the llm-d-router default): dispatch
+// head-of-line-blocks when saturation >= satUsageLimit, where
+// saturation = max(podWaitingDepth/(satQueueDepthThreshold*replicas), kvUtil/satKVUtilThreshold).
+const (
+	satQueueDepthThreshold = 5    // per-replica pod waiting-queue depth "ideal"
+	satKVUtilThreshold     = 0.8  // KV-cache utilization "ideal"
+	satUsageLimit          = 1.0  // default static usage-limit ceiling
+	dispatchIntervalUs     = 1000 // ~1ms controller cadence (re-arm spacing)
 )
 
 type event struct {
@@ -357,6 +369,9 @@ type sim struct {
 
 	pending []*simSession
 	active  map[string]*simSession
+
+	podWaiting      []*req // dispatched by the flow controller, waiting at the pod(s) to run
+	dispatchPending bool   // at most one flow-dispatch cycle armed at a time
 
 	eq         eventQueue
 	seq        int64
@@ -409,6 +424,8 @@ func (s *sim) activate() {
 func (s *sim) run(sessions []*simSession) {
 	s.queues = map[string][]*req{}
 	s.active = map[string]*simSession{}
+	s.podWaiting = nil
+	s.dispatchPending = false
 	s.pending = sessions
 	tset := map[string]bool{}
 	for _, ss := range sessions {
@@ -432,6 +449,7 @@ func (s *sim) run(sessions []*simSession) {
 		case evArrival:
 			ev.r.enqueueUs = simNowMicros
 			s.queues[ev.r.tenant] = append(s.queues[ev.r.tenant], ev.r)
+			s.scheduleDispatch(0) // a new flow-queued request -> run a dispatch cycle
 		case evCompletion:
 			s.running--
 			ev.r.completeUs = simNowMicros
@@ -451,8 +469,121 @@ func (s *sim) run(sessions []*simSession) {
 			ev.r.input = nil // no longer needed; let the id stream be GC'd
 			s.completed = append(s.completed, ev.r)
 			s.onEventComplete(ev.r)
+			s.podAdmit()          // a batch slot freed -> admit waiting pod requests
+			s.scheduleDispatch(0) // saturation may have dropped -> resume flow dispatch
+		case evDispatch:
+			s.dispatchPending = false
+			s.flowDispatch()
 		}
-		s.dispatch()
+	}
+}
+
+// kvUtil is the KV-cache utilization fraction used by the saturation detector.
+// In --light-kv mode the KV cache isn't populated (ample KV assumed), so the KV
+// term is omitted (0) and the pod waiting-queue depth drives saturation.
+func (s *sim) kvUtil() float64 {
+	if s.light {
+		return 0
+	}
+	return s.kv.utilization()
+}
+
+// saturated reports the real utilization detector's verdict: the backend is
+// saturated (and the flow controller head-of-line-blocks) when the worse of the
+// pod queue-depth ratio and the KV-utilization ratio reaches the usage limit.
+func (s *sim) saturated() bool {
+	sat := float64(len(s.podWaiting)) / float64(satQueueDepthThreshold*s.replicas)
+	if kv := s.kvUtil() / satKVUtilThreshold; kv > sat {
+		sat = kv
+	}
+	return sat >= satUsageLimit
+}
+
+// scheduleDispatch arms a single flow-control dispatch cycle at simNow+delay,
+// deduped so at most one is pending (mirrors the real controller's ticker/arrival
+// re-arm; the cadence makes head-wait advance between Picks).
+func (s *sim) scheduleDispatch(delayUs int64) {
+	if s.dispatchPending {
+		return
+	}
+	s.dispatchPending = true
+	s.push(simNowMicros+delayUs, evDispatch, nil)
+}
+
+func (s *sim) anyQueued() bool {
+	for _, t := range s.tenants {
+		if len(s.queues[t]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// podAdmit is the backend's continuous batching: greedily move requests from the
+// pod waiting queue into the running batch while a slot is free and KV can be
+// allocated. A KV-full stop leaves requests in podWaiting (raising saturation).
+func (s *sim) podAdmit() {
+	for s.running < s.maxBatch*s.replicas && len(s.podWaiting) > 0 {
+		r := s.podWaiting[0]
+		var covered int
+		if s.light {
+			ev := r.sess.events[r.evIdx]
+			covered = (ev.covered / s.blockSize) * s.blockSize
+			if covered > r.inCount {
+				covered = r.inCount
+			}
+			s.lightCovered += int64(covered)
+			s.lightInTotal += int64(r.inCount)
+		} else {
+			var ok bool
+			covered, ok = s.kv.allocatePrefill(r.reqID, r.input)
+			if !ok {
+				s.stalls++ // KV-pressure: can't admit more this step; rest stay waiting
+				return
+			}
+			decodeBlocks := (r.output + s.blockSize - 1) / s.blockSize
+			if !s.kv.reserveBlocks(r.reqID, decodeBlocks) {
+				s.kv.release(r.reqID)
+				s.stalls++
+				return
+			}
+			if used := s.kv.usedBlocks(); used > s.kvPeak {
+				s.kvPeak = used
+			}
+		}
+		s.podWaiting = s.podWaiting[1:]
+		r.coveredToks = covered
+		r.runStartUs = simNowMicros
+		s.running++
+		// Per-replica batch size (decode roofline is per-pod); replicas=1 -> running.
+		r.batchAtAdmit = (s.running + s.replicas - 1) / s.replicas
+		s.push(simNowMicros+s.serviceUs(r), evCompletion, r)
+	}
+}
+
+// flowDispatch runs ONE flow-control dispatch cycle: if the backend is not
+// saturated, Pick one program's head request and hand it to the pod (PreRequest /
+// inFlight++ fires here, as in the real Director). It then re-arms the next cycle
+// if work remains -- one dispatch per cycle, mirroring the real dispatchCycle.
+func (s *sim) flowDispatch() {
+	if s.saturated() {
+		return // head-of-line block; resume on the next completion
+	}
+	tenant := s.choose() // the real plugin's Pick (or fcfs/sjf baseline)
+	if tenant == "" {
+		return
+	}
+	q := s.queues[tenant]
+	r := q[0]
+	s.queues[tenant] = q[1:]
+	r.dispatchUs = simNowMicros // flow-queue wait ends here -- the wait Pick controls
+	if s.picker == "las" {
+		s.pre.PreRequest(s.ctx, r.ir, nil) // RecordDispatched / inFlight++ at flow dispatch
+	}
+	s.podWaiting = append(s.podWaiting, r)
+	s.podAdmit() // the pod may start it immediately if a slot is free
+	if !s.saturated() && s.anyQueued() {
+		s.scheduleDispatch(dispatchIntervalUs) // one per cycle, spaced by the cadence
 	}
 }
 
@@ -480,62 +611,6 @@ func (s *sim) onEventComplete(r *req) {
 		}
 		delete(s.active, sess.id)
 		s.activate()
-	}
-}
-
-func (s *sim) dispatch() {
-	for s.running < s.maxBatch*s.replicas {
-		tenant := s.choose()
-		if tenant == "" {
-			return
-		}
-		q := s.queues[tenant]
-		r := q[0]
-
-		var covered int
-		if s.light {
-			// Segment-derived reused prefix, block-aligned; assume ample KV (no
-			// eviction / admission stalls). Avoids materializing + hashing the
-			// (possibly 100k+ token) id stream.
-			ev := r.sess.events[r.evIdx]
-			covered = (ev.covered / s.blockSize) * s.blockSize
-			if covered > r.inCount {
-				covered = r.inCount
-			}
-			s.lightCovered += int64(covered)
-			s.lightInTotal += int64(r.inCount)
-		} else {
-			var ok bool
-			covered, ok = s.kv.allocatePrefill(r.reqID, r.input)
-			if !ok {
-				s.stalls++ // KV-pressure admission stall (HoL); retry after a completion
-				return
-			}
-			decodeBlocks := (r.output + s.blockSize - 1) / s.blockSize
-			if !s.kv.reserveBlocks(r.reqID, decodeBlocks) {
-				s.kv.release(r.reqID)
-				s.stalls++
-				return
-			}
-		}
-
-		s.queues[tenant] = q[1:] // commit the dequeue
-		r.coveredToks = covered
-		r.dispatchUs = simNowMicros
-		s.running++
-		// Per-replica batch size: the aggregate in-flight requests are spread evenly
-		// across `replicas` pods, so each pod's continuous batch is ~running/replicas
-		// (the decode roofline is per-pod). With replicas=1 this is just `running`.
-		r.batchAtAdmit = (s.running + s.replicas - 1) / s.replicas
-		if !s.light {
-			if used := s.kv.usedBlocks(); used > s.kvPeak {
-				s.kvPeak = used
-			}
-		}
-		if s.picker == "las" {
-			s.pre.PreRequest(s.ctx, r.ir, nil)
-		}
-		s.push(simNowMicros+s.serviceUs(r), evCompletion, r)
 	}
 }
 
