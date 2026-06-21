@@ -21,16 +21,23 @@ the real plugin and drives its real lifecycle hooks (`Pick` → `PreRequest` →
 ## ▶ Run the evaluator (score a candidate)
 
 ```bash
-# from this directory. Scores the seed (or any candidate .go) -> combined_score
-# (higher is better), aggregated over several seeds. GO_BIN = your Go binary.
-GO_BIN=/c/Users/surya/sdk/go/bin/go.exe python evaluator.py strategy_las.go
+# from this directory.
+# 1. ONE-TIME: build the pinned llm-d-router clone the evaluator overlays onto.
+#    Self-contained: clones upstream + applies clock-seam.patch + simclock.go.
+#    Never pushes to llm-d-router. Needs `git` + `go` on PATH (any OS/arch).
+bash setup_clone.sh
+# 2. score the seed (or any candidate .go) -> combined_score (higher is better),
+#    aggregated over several seeds. `go` is taken from PATH; if it isn't there,
+#    set GO_BIN, e.g.  GO_BIN=$(which go) python evaluator.py strategy_las.go
+python evaluator.py strategy_las.go
 ```
 
 Returns `{combined_score, validity, seed*_p99_wait_ms, seed*_jain_wait, ...}`.
 Missing `EVOLVE-BLOCK` markers / compile errors / runtime failures fail **safe** to
-`combined_score: 0.0` with an `error`. (Needs the pinned `../../../../llm-d-router`
-clone, Go 1.25, and `traces/sessions_harness.json` — all present.) The full
-evolution run is in [§3 below](#3-run-the-evolution).
+`combined_score: 0.0` with an `error`. By default the evaluator scores over the
+**full corpus — all 1,781 programs** (`traces/sessions_full.json`, committed) at a
+program arrival rate of 15/s, single replica, on the Qwen3-30B-A3B/4×H100 profile.
+The full evolution run is in [§3 below](#3-run-the-evolution).
 
 ---
 
@@ -75,11 +82,12 @@ real-trace replay as a per-session **causal DAG**. The Docker
 > `llama-3.1-8b-h100`). **Uncalibrated** (published H100 coefficients) → latencies
 > are *relative rankings*, not physical. e2e p99 on the real trace: Qwen3-MoE
 > ≈ 0.45 s, Llama-8B ≈ 1.15 s, Llama-70B ≈ 2.7 s (4×H100) — the right MoE-vs-dense
-> ordering. **Leverage finding:** Qwen3-MoE/4×H100 is too fast to queue on this
-> 137-session workload, so evolution uses the heavier **Llama-3.1-70B/4×H100** at
-> `concurrent=96 / max-batch=4` — the contended regime where fair scheduling
-> matters (baseline LAS p99 ≈ 9.4 s / Jain ≈ 0.64; a wait-weighted Pick reaches
-> ≈ 7.7 s / 0.99).
+> ordering. **Leverage finding:** Qwen3-MoE is too fast to queue on the small
+> 137-session harness, but over the **full 1,781-program corpus** at an open-loop
+> arrival rate of 15/s on a single replica it is firmly over-subscribed, so it is
+> the default evolution regime (baseline LAS p99-wait ≈ 488 s / Jain ≈ 0.65; the
+> fair FCFS-like optimum reaches ≈ 209 s / 0.95). Heavier profiles
+> (`llama-3.1-70b-4xh100`) remain available via `--profile` / `objective.yaml`.
 
 ---
 
@@ -93,6 +101,8 @@ benchmarks/serving/llm_d_las/
 ├── objective.yaml       # combined_score definition (read by evaluator.py, not skydiscover)
 ├── config.yaml          # skydiscover run config (LLM, prompt, evaluator)
 ├── clock-seam.patch     # the wall-clock→nowFunc diff applied to the pinned clone
+├── simclock.go          # the seam's new file, copied into the clone by setup_clone.sh
+├── setup_clone.sh       # one-time: build the pinned llm-d-router clone (self-contained)
 ├── make_trace.py        # HF parquet → per-session causal-DAG sessions.json (M3b)
 ├── traces/              # raw parquet shards + preprocessed sessions{,_harness}.json
 └── sim/                 # the discrete-event simulator (Go module)
@@ -105,9 +115,10 @@ benchmarks/serving/llm_d_las/
     └── dag_test.go      # DAG-engine tests: branch overlap, serialization, segment id-reuse (M3b)
 ```
 
-Sibling clones (one level above the skydiscover repo), pinned:
-`../llm-d-router @48b7dffe` · `../inference-sim @d059008f` (BLIS) ·
-`../inference-perf @f6a819e9`.
+Build dependency (one level above the skydiscover repo): the pinned
+`../llm-d-router @48b7dffe` clone — set up by `bash setup_clone.sh`. (`inference-sim`
+@d059008f and `inference-perf` @f6a819e9 were the *porting sources* for the
+roofline / DAG builder; they are NOT needed to build or run the eval.)
 
 ---
 
@@ -153,14 +164,18 @@ saturation detector and engine are faithful **models**.
 
 ## Prerequisites
 
-- **Go 1.25.11** (matches `llm-d-router` `go.mod`; built natively, no CGO).
-- The three sibling clones above (already cloned & pinned).
+- **Go 1.25.x** on `PATH` (matches `llm-d-router` `go.mod`; built natively, no
+  CGO; any OS/arch — macOS arm64/amd64, Linux, Windows).
+- **The pinned `llm-d-router` clone** — the ONLY external dependency and the one
+  thing not already in this repo. Run **`bash setup_clone.sh`** once: it clones
+  upstream read-only, pins `48b7dffe`, applies `clock-seam.patch`, and drops in
+  `simclock.go`. Self-contained (patch + `simclock.go` are committed here) and
+  never pushes to `llm-d-router`.
 - **Python 3.12 + PyYAML** for `evaluator.py` (`pip install pyyaml`).
-- For the full skydiscover loop: the skydiscover Python env + an LLM endpoint
-  (`LITELLM_API_BASE`, `LITELLM_API_KEY`).
+- For the full skydiscover loop: the skydiscover Python env + an LLM endpoint.
 
-Set `GO_BIN` to your go binary if `go` isn't on `PATH` (native Windows dev used
-`GO_BIN=/c/Users/surya/sdk/go/bin/go.exe`).
+Set `GO_BIN` to your go binary only if `go` isn't on `PATH` (e.g.
+`GO_BIN=$(which go)` on macOS/Linux).
 
 ---
 
@@ -270,12 +285,12 @@ HuggingFace shards, ~940 MB, gitignored, then rebuilds the trace).
   fair, → 0 = one tenant starved.
 - **throughput** is engine-bound (not a `Pick` lever) — reported for context.
 
-Example (M2c roofline, Llama-3.1-70B/4×H100, `concurrent=96 / max-batch=4`, real
-DAG trace): default LAS scores `combined ≈ 0.131` (p99 wait ≈ 9.4 s, Jain ≈ 0.64
-— it weights attained-service heavily, so one program's tail suffers); a one-line
-reweight toward head-wait scores `combined ≈ 0.54` (p99 wait ≈ 7.7 s, Jain ≈ 0.99).
-Evolution climbs this gap. The scheduler↔KV-locality coupling still holds: `Pick`
-affects the KV hit rate, a real latency↔fairness↔cache tradeoff to explore.
+Example (default regime — Qwen3-30B-A3B/4×H100, full corpus, open-loop rate 15/s,
+single replica): the seed LAS scores `combined ≈ 0.19` (p99 wait ≈ 488 s, Jain
+≈ 0.65 — it weights attained-service heavily, so some programs' tail suffers); a
+head-wait-driven, FCFS-like Pick scores `combined ≈ 0.69` (p99 wait ≈ 209 s, Jain
+≈ 0.95). Evolution climbs this gap. The scheduler↔KV-locality coupling still holds:
+`Pick` affects the KV hit rate, a real latency↔fairness↔cache tradeoff to explore.
 
 ---
 

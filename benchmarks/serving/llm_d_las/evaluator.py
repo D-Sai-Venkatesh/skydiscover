@@ -125,6 +125,8 @@ def evaluate(program_path):
                     f"--profile={sim.get('profile', 'qwen3-30b-a3b-4xh100')}",
                     f"--out={out_path}",
                 ]
+                if sim.get("light_kv"):
+                    cmd.append("--light-kv")
                 if obj.get("trace"):
                     cmd.append(f"--trace={os.path.join(HERE, obj['trace'])}")
                 r = subprocess.run(cmd, cwd=SIM_DIR, capture_output=True,

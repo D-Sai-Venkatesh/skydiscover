@@ -1,0 +1,6 @@
+# This benchmark is developed on Windows but RUN on macOS/Linux. Force LF on
+# shell scripts and patch files so they execute / apply correctly there
+# regardless of the checkout's core.autocrlf setting (a CRLF shebang fails with
+# "bad interpreter: ...^M"; a CRLF patch can break `git apply`).
+*.sh    text eol=lf
+*.patch text eol=lf

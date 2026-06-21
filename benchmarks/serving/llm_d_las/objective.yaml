@@ -5,16 +5,17 @@
 #   combined       = latency_score^w_latency * fairness_score^w_fairness
 # Read by evaluator.py itself (NOT skydiscover's config.yaml, which drops unknown top-level keys).
 #
-# Tuned for the faithful-saturation engine. FINDING: with the real utilization
-# saturation gate, Pick is almost PURELY a fairness lever -- it barely moves the
-# p99 queue-wait tail (set by the saturation regime, not by Pick order: baseline
-# ~7.2s vs a wait-weighted Pick ~7.0s). So the score gradient comes from the
-# fairness term; latency_scale acts as a GUARD that penalizes tail-blowup policies.
-#
-# latency_scale_ms ~= baseline p99 wait (~7s), so latency_score sits ~0.5 at
-# baseline and is most sensitive there -- a Pick that inflates p99 (e.g. SJF's
-# ~15s) is penalized (latency_score -> ~0.32).
-latency_scale_ms: 7000.0
+# Tuned for the DEFAULT regime: the FULL corpus (all 1,781 programs) on the
+# Qwen3-30B-A3B/4xH100 profile at session_rate=15, single replica (an
+# over-subscribed backend, so absolute waits are large -- this is a
+# relative-ranking sim, not physical time). A FAIR, head-wait-driven Pick
+# (FCFS-like) wins on BOTH axes:
+#   LAS  p99 ~4.88e5 ms / jain 0.65   (seed / baseline)
+#   FCFS p99 ~2.09e5 ms / jain 0.95   (the fair optimum evolution should approach)
+#   SJF  p99 ~4.19e6 ms / jain 0.40   (worst -- penalized on both terms)
+# latency_scale_ms ~= baseline LAS p99 so latency_score sits ~0.5 at baseline and
+# is most sensitive there; a tail-inflating Pick (SJF) is driven toward ~0.11.
+latency_scale_ms: 500000.0
 # Per-program Jain over average wait. Baseline LAS ~0.62, a fairer Pick reaches
 # ~0.97; a 0.4 floor keeps baseline off the floor (fairness ~0.34) with a clean
 # ~3.4x gradient toward the fair optimum and zeroes only genuinely-unfair policies.
@@ -26,19 +27,25 @@ w_fairness: 1.0
 # mode) and aggregate (mean) so one ordering can't be overfit.
 seeds: [1, 2, 3]
 
-# Real Exgentic trace (causal-DAG schema, program=harness for Pick leverage),
-# relative to this dir. Comment out to use the synthetic workload.
-# Build it with: python make_trace.py --program-key harness --out traces/sessions_harness.json
-trace: traces/sessions_harness.json
+# Real Exgentic trace (causal-DAG schema), relative to this dir. DEFAULT = the
+# FULL corpus: ALL 1,781 programs (one program per session), committed (8.3 MB),
+# so no download is needed. Comment out to use the synthetic workload.
+#   - For a higher Pick FAIRNESS-leverage regime (few fat program-tenants instead
+#     of 1,781 singletons), swap in traces/sessions_harness.json (3 programs / 137
+#     sessions; built with: python make_trace.py --program-key harness ...).
+trace: traces/sessions_full.json
 
 sim:
   # OPEN-LOOP operating point: programs (sessions) arrive at session_rate/sec
-  # (Poisson), independent of completions, so `concurrent` is IGNORED and the load
-  # is set purely by the arrival rate. On the heavier Llama-3.1-70B/4xH100 profile
-  # (where fair scheduling matters), session_rate=15 over the 137-session harness
-  # trace is a contended regime with strong Pick leverage:
-  #   LAS p99 ~7.5s / Jain ~0.60  vs  FCFS ~7.1s / 1.0  vs  SJF ~13.3s / 0.9.
+  # ("program arrival rate", Poisson), independent of completions, so `concurrent`
+  # is IGNORED and the load is set purely by the arrival rate. session_rate=15 on
+  # the Qwen3-30B-A3B/4xH100 profile, single replica, over all 1,781 programs is an
+  # over-subscribed backend (queues build over the ~119s arrival window) -- Pick
+  # then matters a lot for who waits (see the LAS/FCFS/SJF spread above).
   session_rate: 15
+  light_kv: true  # REQUIRED for the full corpus: contexts are huge (avg ~36k, max
+                  # ~178k tokens); segment-derived KV reuse avoids ~10GB of per-token
+                  # id materialization (assumes ample KV -- the KV term is omitted).
   max_batch: 4
   replicas: 1     # backend model-server pods; aggregate batch = max_batch * replicas
   concurrent: 96  # ignored when session_rate > 0 (open-loop)
@@ -48,4 +55,4 @@ sim:
   block_size: 16
   # FLOPs/bandwidth roofline profile (M2c). One of:
   #   qwen3-30b-a3b-4xh100 | llama-3.1-70b-4xh100 | llama-3.1-8b-h100
-  profile: llama-3.1-70b-4xh100
+  profile: qwen3-30b-a3b-4xh100
