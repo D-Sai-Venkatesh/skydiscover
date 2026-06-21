@@ -2,3 +2,5 @@
 __pycache__/
 *.pyc
 *.exe
+# regenerable per-program dumps (sim --dump-programs output)
+analysis/*_programs.json

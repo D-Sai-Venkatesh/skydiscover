@@ -179,6 +179,19 @@ cd sim && go run . --picker=las --seed=1 >a && go run . --picker=las --seed=1 >b
 cd ../../../../llm-d-router && go test ./pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/...
 ```
 
+### 5. Per-program CDF plots
+```bash
+# Dump one record per program (with program=session_id, one program = one agent
+# run), then plot CDFs of per-program e2e serving latency (overall + grouped by
+# number of requests). e2e_ms = sum of per-request queue+prefill+decode.
+cd sim && go run . --picker=las --trace=../traces/sessions.json \
+  --profile=qwen3-30b-a3b-4xh100 --concurrent=64 --max-batch=8 --kv-blocks=4096 \
+  --dump-programs=../analysis/qwen3_programs.json
+cd ../analysis && python plot_programs_cdf.py --in qwen3_programs.json \
+  --out qwen3_cdf.png --title "Qwen3-30B-A3B / 4xH100"   # needs matplotlib
+```
+The script works for any `--profile` (swap the dump and `--title`).
+
 ---
 
 ## Configuration

@@ -652,6 +652,64 @@ func (s *sim) metrics(seed int64) metrics {
 	}
 }
 
+// ---- per-program records (CDF analysis) -------------------------------------
+
+// programRec aggregates one program's (tenant's) completed requests. With
+// program=session_id each program is one agent run, so num_requests is the
+// session's turn/event count. e2e_ms is the program's total serving latency
+// (sum of per-request enqueue->complete, i.e. queue wait + prefill + decode);
+// wall_ms is its calendar span (first enqueue -> last complete, which also
+// includes inter-turn think gaps).
+type programRec struct {
+	Program      string  `json:"program"`
+	NumRequests  int     `json:"num_requests"`
+	E2EMs        float64 `json:"e2e_ms"`
+	WallMs       float64 `json:"wall_ms"`
+	MeanWaitMs   float64 `json:"mean_wait_ms"`
+	SumServiceMs float64 `json:"sum_service_ms"`
+}
+
+func (s *sim) programRecords() []programRec {
+	type acc struct {
+		n                  int
+		e2e, svc, wait     float64
+		firstEnq, lastComp int64
+	}
+	m := map[string]*acc{}
+	for _, r := range s.completed {
+		a := m[r.tenant]
+		if a == nil {
+			a = &acc{firstEnq: r.enqueueUs, lastComp: r.completeUs}
+			m[r.tenant] = a
+		}
+		a.n++
+		a.e2e += float64(r.completeUs-r.enqueueUs) / 1000.0
+		a.svc += float64(r.completeUs-r.dispatchUs) / 1000.0
+		a.wait += float64(r.dispatchUs-r.enqueueUs) / 1000.0
+		if r.enqueueUs < a.firstEnq {
+			a.firstEnq = r.enqueueUs
+		}
+		if r.completeUs > a.lastComp {
+			a.lastComp = r.completeUs
+		}
+	}
+	progs := make([]string, 0, len(m))
+	for p := range m {
+		progs = append(progs, p)
+	}
+	sort.Strings(progs)
+	recs := make([]programRec, 0, len(progs))
+	for _, p := range progs {
+		a := m[p]
+		recs = append(recs, programRec{
+			Program: p, NumRequests: a.n, E2EMs: a.e2e,
+			WallMs: float64(a.lastComp-a.firstEnq) / 1000.0,
+			MeanWaitMs: a.wait / float64(a.n), SumServiceMs: a.svc,
+		})
+	}
+	return recs
+}
+
 // ---- main -------------------------------------------------------------------
 
 func main() {
@@ -666,6 +724,7 @@ func main() {
 	out := flag.String("out", "", "also write metrics JSON to this file")
 	trace := flag.String("trace", "", "path to sessions.json from make_trace.py; empty = synthetic workload")
 	profile := flag.String("profile", "qwen3-30b-a3b-4xh100", "roofline profile: qwen3-30b-a3b-4xh100|llama-3.1-70b-4xh100|llama-3.1-8b-h100")
+	dumpPrograms := flag.String("dump-programs", "", "write per-program e2e records (JSON array) to this file (for CDF analysis)")
 	flag.Parse()
 
 	rp, ok := profiles[*profile]
@@ -714,6 +773,13 @@ func main() {
 	if *out != "" {
 		if err := os.WriteFile(*out, b, 0o644); err != nil {
 			fmt.Fprintln(os.Stderr, "write out error:", err)
+			os.Exit(1)
+		}
+	}
+	if *dumpPrograms != "" {
+		pb, _ := json.MarshalIndent(s.programRecords(), "", "  ")
+		if err := os.WriteFile(*dumpPrograms, pb, 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, "write dump-programs error:", err)
 			os.Exit(1)
 		}
 	}
